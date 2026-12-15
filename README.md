@@ -1,4 +1,4 @@
-# ffmpeg-cuda-metrics
+# Video_Metrics_CUDA
 
 GPU-accelerated video quality metrics for FFmpeg, as two new CUDA filters:
 
