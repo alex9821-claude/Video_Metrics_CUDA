@@ -1,0 +1,1256 @@
+diff --git a/configure b/configure
+index f5e1fbb..ba61b16 100755
+--- a/configure
++++ b/configure
+@@ -3555,6 +3555,10 @@ transpose_cuda_filter_deps="ffnvcodec"
+ transpose_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ overlay_cuda_filter_deps="ffnvcodec"
+ overlay_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
++psnr_cuda_filter_deps="ffnvcodec"
++psnr_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
++ssim_cuda_filter_deps="ffnvcodec"
++ssim_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ pad_cuda_filter_deps="ffnvcodec"
+ pad_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ 
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+index e00652e..8ea08bf 100644
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -454,6 +454,8 @@ OBJS-$(CONFIG_PROCAMP_VAAPI_FILTER)          += vf_procamp_vaapi.o vaapi_vpp.o
+ OBJS-$(CONFIG_PROGRAM_OPENCL_FILTER)         += vf_program_opencl.o opencl.o framesync.o
+ OBJS-$(CONFIG_PSEUDOCOLOR_FILTER)            += vf_pseudocolor.o
+ OBJS-$(CONFIG_PSNR_FILTER)                   += vf_psnr.o framesync.o psnr.o
++OBJS-$(CONFIG_PSNR_CUDA_FILTER)              += vf_psnr_cuda.o framesync.o vf_psnr_cuda.ptx.o \
++                                                cuda/load_helper.o
+ OBJS-$(CONFIG_PULLUP_FILTER)                 += vf_pullup.o
+ OBJS-$(CONFIG_QP_FILTER)                     += vf_qp.o
+ OBJS-$(CONFIG_QUIRC_FILTER)                  += vf_quirc.o
+@@ -520,6 +522,8 @@ OBJS-$(CONFIG_SPP_FILTER)                    += vf_spp.o qp_table.o
+ OBJS-$(CONFIG_SR_FILTER)                     += vf_sr.o
+ OBJS-$(CONFIG_SR_AMF_FILTER)                 += vf_sr_amf.o scale_eval.o vf_amf_common.o
+ OBJS-$(CONFIG_SSIM_FILTER)                   += vf_ssim.o framesync.o
++OBJS-$(CONFIG_SSIM_CUDA_FILTER)              += vf_ssim_cuda.o framesync.o vf_ssim_cuda.ptx.o \
++                                                cuda/load_helper.o
+ OBJS-$(CONFIG_SSIM360_FILTER)                += vf_ssim360.o framesync.o
+ OBJS-$(CONFIG_STEREO3D_FILTER)               += vf_stereo3d.o
+ OBJS-$(CONFIG_STREAMSELECT_FILTER)           += f_streamselect.o framesync.o
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+index 931ac84..6af5eb3 100644
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -424,6 +424,7 @@ extern const FFFilter ff_vf_procamp_vaapi;
+ extern const FFFilter ff_vf_program_opencl;
+ extern const FFFilter ff_vf_pseudocolor;
+ extern const FFFilter ff_vf_psnr;
++extern const FFFilter ff_vf_psnr_cuda;
+ extern const FFFilter ff_vf_pullup;
+ extern const FFFilter ff_vf_qp;
+ extern const FFFilter ff_vf_qrencode;
+@@ -490,6 +491,7 @@ extern const FFFilter ff_vf_split;
+ extern const FFFilter ff_vf_spp;
+ extern const FFFilter ff_vf_sr;
+ extern const FFFilter ff_vf_ssim;
++extern const FFFilter ff_vf_ssim_cuda;
+ extern const FFFilter ff_vf_ssim360;
+ extern const FFFilter ff_vf_stereo3d;
+ extern const FFFilter ff_vf_streamselect;
+diff --git a/libavfilter/vf_psnr_cuda.c b/libavfilter/vf_psnr_cuda.c
+new file mode 100644
+index 0000000..a7a3dd8
+--- /dev/null
++++ b/libavfilter/vf_psnr_cuda.c
+@@ -0,0 +1,451 @@
++/*
++ * Copyright (c) 2026
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * PSNR / MSE between two CUDA video streams, computed on the GPU.
++ * Behaves like the software psnr filter: the main input is passed through,
++ * per-frame stats go to metadata and optionally a stats file, and a summary
++ * is logged at the end.
++ *
++ * Written against FFmpeg 9.1 (FFFilter / FilterLink APIs).
++ */
++
++#include <errno.h>
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "libavutil/avstring.h"
++#include "libavutil/common.h"
++#include "libavutil/cuda_check.h"
++#include "libavutil/file_open.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_cuda_internal.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++
++#include "avfilter.h"
++#include "filters.h"
++#include "formats.h"
++#include "framesync.h"
++#include "video.h"
++#include "cuda/load_helper.h"
++
++#define MAX_COMPS 4
++#define BLOCK_X   32
++#define BLOCK_Y   8
++#define MAX_GRID  64
++#define DIV_UP(a, b) (((a) + (b) - 1) / (b))
++
++#define CHECK_CU(x) FF_CUDA_CHECK_DL(ctx, cu, x)
++
++extern const unsigned char ff_vf_psnr_cuda_ptx_data[];
++extern const unsigned int  ff_vf_psnr_cuda_ptx_len;
++
++typedef struct CompInfo {
++    int plane;
++    int offset;     /* byte offset of the first sample inside the plane */
++    int step;       /* bytes between horizontally adjacent samples */
++    int bytes;      /* sample width in bytes: 1 or 2 */
++    int w, h;
++    int depth;
++    int shift;
++} CompInfo;
++
++typedef struct PSNRCUDAContext {
++    const AVClass *class;
++    FFFrameSync fs;
++
++    char *stats_file_str;
++    FILE *stats_file;
++
++    AVCUDADeviceContext *hwctx;
++    CUmodule     cu_module;
++    CUfunction   cu_func;
++    CUdeviceptr  d_acc;             /* MAX_COMPS x uint64 SSE accumulators */
++
++    int nb_comps;
++    CompInfo comp[MAX_COMPS];
++    char comp_name[MAX_COMPS + 1];
++
++    double   mse_sum[MAX_COMPS];    /* sum over frames of per-component MSE */
++    double   mse_avg_sum;           /* sum over frames of all-component MSE */
++    uint64_t nb_frames;
++} PSNRCUDAContext;
++
++#define OFFSET(x) offsetof(PSNRCUDAContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
++
++static const AVOption psnr_cuda_options[] = {
++    { "stats_file", "Set file where to store per-frame difference information",
++      OFFSET(stats_file_str), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, FLAGS },
++    { "f",          "Set file where to store per-frame difference information",
++      OFFSET(stats_file_str), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, FLAGS },
++    { NULL }
++};
++
++FRAMESYNC_DEFINE_CLASS(psnr_cuda, PSNRCUDAContext, fs);
++
++/* ---- metric helpers --------------------------------------------------- */
++
++static double get_psnr(double mse, double max_val)
++{
++    if (mse <= 0.0)
++        return INFINITY;
++    return 10.0 * log10(max_val * max_val / mse);
++}
++
++static void set_meta(AVDictionary **md, const char *key, char c, double d)
++{
++    char name[128], val[64];
++
++    if (c)
++        snprintf(name, sizeof(name), "lavfi.psnr.%s.%c", key, c);
++    else
++        snprintf(name, sizeof(name), "lavfi.psnr.%s", key);
++    snprintf(val, sizeof(val), "%0.2f", d);
++    av_dict_set(md, name, val, 0);
++}
++
++/* ---- GPU work --------------------------------------------------------- */
++
++static int compute_sse(AVFilterContext *ctx, const AVFrame *dist,
++                       const AVFrame *ref, uint64_t sse[MAX_COMPS])
++{
++    PSNRCUDAContext *s = ctx->priv;
++    CudaFunctions *cu  = s->hwctx->internal->cuda_dl;
++    static const uint64_t zeros[MAX_COMPS] = { 0 };
++    CUcontext dummy;
++    int ret, c;
++
++    ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++    if (ret < 0)
++        return ret;
++
++    ret = CHECK_CU(cu->cuMemcpyHtoD(s->d_acc, zeros, sizeof(zeros)));
++    if (ret < 0)
++        goto fail;
++
++    for (c = 0; c < s->nb_comps; c++) {
++        const CompInfo *ci = &s->comp[c];
++        CUdeviceptr rp = (CUdeviceptr)(uintptr_t)ref->data[ci->plane]  + ci->offset;
++        CUdeviceptr dp = (CUdeviceptr)(uintptr_t)dist->data[ci->plane] + ci->offset;
++        CUdeviceptr out = s->d_acc + (CUdeviceptr)c * sizeof(uint64_t);
++        int pitch_r = ref->linesize[ci->plane];
++        int pitch_d = dist->linesize[ci->plane];
++        int w = ci->w, h = ci->h;
++        int step = ci->step, bytes = ci->bytes, shift = ci->shift;
++        int gx = FFMIN(DIV_UP(w, BLOCK_X), MAX_GRID);
++        int gy = FFMIN(DIV_UP(h, BLOCK_Y), MAX_GRID);
++        void *args[] = { &rp, &dp, &pitch_r, &pitch_d, &w, &h,
++                         &step, &bytes, &shift, &out };
++
++        ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func, gx, gy, 1,
++                                          BLOCK_X, BLOCK_Y, 1, 0,
++                                          s->hwctx->stream, args, NULL));
++        if (ret < 0)
++            goto fail;
++    }
++
++    ret = CHECK_CU(cu->cuStreamSynchronize(s->hwctx->stream));
++    if (ret < 0)
++        goto fail;
++
++    ret = CHECK_CU(cu->cuMemcpyDtoH(sse, s->d_acc, sizeof(zeros)));
++
++fail:
++    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++    return ret;
++}
++
++static int do_psnr(FFFrameSync *fs)
++{
++    AVFilterContext *ctx = fs->parent;
++    PSNRCUDAContext *s   = ctx->priv;
++    AVFrame *main, *ref;
++    uint64_t sse[MAX_COMPS] = { 0 };
++    double mse[MAX_COMPS], mse_avg, psnr_avg;
++    uint64_t total_sse = 0, total_px = 0;
++    int ret, c;
++
++    ret = ff_framesync_dualinput_get(fs, &main, &ref);
++    if (ret < 0)
++        return ret;
++    if (ctx->is_disabled || !ref)
++        return ff_filter_frame(ctx->outputs[0], main);
++
++    ret = compute_sse(ctx, main, ref, sse);
++    if (ret < 0) {
++        av_frame_free(&main);
++        return ret;
++    }
++
++    for (c = 0; c < s->nb_comps; c++) {
++        uint64_t px = (uint64_t)s->comp[c].w * s->comp[c].h;
++        mse[c] = (double)sse[c] / (double)px;
++        total_sse += sse[c];
++        total_px  += px;
++        s->mse_sum[c] += mse[c];
++    }
++    mse_avg  = (double)total_sse / (double)total_px;
++    psnr_avg = get_psnr(mse_avg, (double)((1 << s->comp[0].depth) - 1));
++    s->mse_avg_sum += mse_avg;
++    s->nb_frames++;
++
++    /* metadata */
++    set_meta(&main->metadata, "mse_avg",  0, mse_avg);
++    set_meta(&main->metadata, "psnr_avg", 0, psnr_avg);
++    for (c = 0; c < s->nb_comps; c++) {
++        double max_val = (double)((1 << s->comp[c].depth) - 1);
++        set_meta(&main->metadata, "mse",  s->comp_name[c], mse[c]);
++        set_meta(&main->metadata, "psnr", s->comp_name[c], get_psnr(mse[c], max_val));
++    }
++
++    /* stats file */
++    if (s->stats_file) {
++        fprintf(s->stats_file, "n:%"PRId64" mse_avg:%0.2f ",
++                (int64_t)s->nb_frames, mse_avg);
++        for (c = 0; c < s->nb_comps; c++)
++            fprintf(s->stats_file, "mse_%c:%0.2f ", s->comp_name[c], mse[c]);
++        fprintf(s->stats_file, "psnr_avg:%0.2f ", psnr_avg);
++        for (c = 0; c < s->nb_comps; c++) {
++            double max_val = (double)((1 << s->comp[c].depth) - 1);
++            fprintf(s->stats_file, "psnr_%c:%0.2f ", s->comp_name[c],
++                    get_psnr(mse[c], max_val));
++        }
++        fprintf(s->stats_file, "\n");
++    }
++
++    return ff_filter_frame(ctx->outputs[0], main);
++}
++
++/* ---- filter plumbing -------------------------------------------------- */
++
++static av_cold int init(AVFilterContext *ctx)
++{
++    PSNRCUDAContext *s = ctx->priv;
++
++    if (s->stats_file_str) {
++        if (!strcmp(s->stats_file_str, "-")) {
++            s->stats_file = stdout;
++        } else {
++            s->stats_file = avpriv_fopen_utf8(s->stats_file_str, "w");
++            if (!s->stats_file) {
++                int err = AVERROR(errno);
++                av_log(ctx, AV_LOG_ERROR, "Could not open stats file %s: %s\n",
++                       s->stats_file_str, av_err2str(err));
++                return err;
++            }
++        }
++    }
++    return 0;
++}
++
++static int config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx  = outlink->src;
++    PSNRCUDAContext *s    = ctx->priv;
++    AVFilterLink *mainlnk = ctx->inputs[0];
++    AVFilterLink *reflnk  = ctx->inputs[1];
++    FilterLink *mainl     = ff_filter_link(mainlnk);
++    FilterLink *refl      = ff_filter_link(reflnk);
++    FilterLink *outl      = ff_filter_link(outlink);
++    AVBufferRef *main_ref = mainl->hw_frames_ctx;
++    AVBufferRef *ref_ref  = refl->hw_frames_ctx;
++    AVHWFramesContext *mfc, *rfc;
++    const AVPixFmtDescriptor *desc;
++    CudaFunctions *cu;
++    CUcontext dummy;
++    int ret, c;
++
++    if (!main_ref || !ref_ref) {
++        av_log(ctx, AV_LOG_ERROR, "Both inputs must be CUDA hardware frames.\n");
++        return AVERROR(EINVAL);
++    }
++    mfc = (AVHWFramesContext *)main_ref->data;
++    rfc = (AVHWFramesContext *)ref_ref->data;
++
++    if (mfc->sw_format != rfc->sw_format) {
++        av_log(ctx, AV_LOG_ERROR,
++               "Input pixel formats differ (%s vs %s); convert one with scale_cuda.\n",
++               av_get_pix_fmt_name(mfc->sw_format),
++               av_get_pix_fmt_name(rfc->sw_format));
++        return AVERROR(EINVAL);
++    }
++    if (mainlnk->w != reflnk->w || mainlnk->h != reflnk->h) {
++        av_log(ctx, AV_LOG_ERROR,
++               "Input sizes differ (%dx%d vs %dx%d).\n",
++               mainlnk->w, mainlnk->h, reflnk->w, reflnk->h);
++        return AVERROR(EINVAL);
++    }
++
++    s->hwctx = mfc->device_ctx->hwctx;
++    if (((AVCUDADeviceContext *)rfc->device_ctx->hwctx)->cuda_ctx != s->hwctx->cuda_ctx) {
++        av_log(ctx, AV_LOG_ERROR, "Inputs live on different CUDA contexts.\n");
++        return AVERROR(EINVAL);
++    }
++
++    desc = av_pix_fmt_desc_get(mfc->sw_format);
++    if (!desc || desc->nb_components > MAX_COMPS ||
++        (desc->flags & (AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_FLOAT))) {
++        av_log(ctx, AV_LOG_ERROR, "Unsupported pixel format %s.\n",
++               av_get_pix_fmt_name(mfc->sw_format));
++        return AVERROR(EINVAL);
++    }
++
++    s->nb_comps = desc->nb_components;
++    snprintf(s->comp_name, sizeof(s->comp_name), "%s",
++             (desc->flags & AV_PIX_FMT_FLAG_RGB) ? "rgba" : "yuva");
++    s->comp_name[s->nb_comps] = '\0';
++
++    for (c = 0; c < s->nb_comps; c++) {
++        const AVComponentDescriptor *cd = &desc->comp[c];
++        CompInfo *ci = &s->comp[c];
++        int chroma = (c == 1 || c == 2);
++
++        ci->plane  = cd->plane;
++        ci->offset = cd->offset;
++        ci->step   = cd->step;
++        ci->depth  = cd->depth;
++        ci->shift  = cd->shift;
++        ci->bytes  = (cd->depth + cd->shift > 8) ? 2 : 1;
++        ci->w      = chroma ? AV_CEIL_RSHIFT(mainlnk->w, desc->log2_chroma_w) : mainlnk->w;
++        ci->h      = chroma ? AV_CEIL_RSHIFT(mainlnk->h, desc->log2_chroma_h) : mainlnk->h;
++    }
++
++    /* load kernel + allocate accumulators once */
++    if (!s->cu_module) {
++        cu = s->hwctx->internal->cuda_dl;
++
++        ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++        if (ret < 0)
++            return ret;
++
++        ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
++                                  ff_vf_psnr_cuda_ptx_data, ff_vf_psnr_cuda_ptx_len);
++        if (ret >= 0)
++            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func, s->cu_module, "psnr_sse"));
++        if (ret >= 0)
++            ret = CHECK_CU(cu->cuMemAlloc(&s->d_acc, MAX_COMPS * sizeof(uint64_t)));
++
++        CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++        if (ret < 0)
++            return ret;
++    }
++
++    /* output mirrors the main input */
++    outlink->w = mainlnk->w;
++    outlink->h = mainlnk->h;
++    outlink->sample_aspect_ratio = mainlnk->sample_aspect_ratio;
++    outlink->time_base = mainlnk->time_base;
++    outl->frame_rate = mainl->frame_rate;
++
++    av_buffer_unref(&outl->hw_frames_ctx);
++    outl->hw_frames_ctx = av_buffer_ref(main_ref);
++    if (!outl->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++
++    ret = ff_framesync_init_dualinput(&s->fs, ctx);
++    if (ret < 0)
++        return ret;
++    s->fs.on_event = do_psnr;
++
++    ret = ff_framesync_configure(&s->fs);
++    if (ret < 0)
++        return ret;
++
++    outlink->time_base = s->fs.time_base;
++    return 0;
++}
++
++static int activate(AVFilterContext *ctx)
++{
++    PSNRCUDAContext *s = ctx->priv;
++    return ff_framesync_activate(&s->fs);
++}
++
++static av_cold void uninit(AVFilterContext *ctx)
++{
++    PSNRCUDAContext *s = ctx->priv;
++    int c;
++
++    if (s->nb_frames > 0) {
++        char buf[256] = "";
++        double n = (double)s->nb_frames;
++        double max_y = (double)((1 << s->comp[0].depth) - 1);
++
++        for (c = 0; c < s->nb_comps; c++) {
++            double max_val = (double)((1 << s->comp[c].depth) - 1);
++            av_strlcatf(buf, sizeof(buf), " %c:%f", s->comp_name[c],
++                        get_psnr(s->mse_sum[c] / n, max_val));
++        }
++        av_log(ctx, AV_LOG_INFO, "PSNR%s average:%f\n", buf,
++               get_psnr(s->mse_avg_sum / n, max_y));
++    }
++
++    ff_framesync_uninit(&s->fs);
++
++    if (s->hwctx && (s->cu_module || s->d_acc)) {
++        CudaFunctions *cu = s->hwctx->internal->cuda_dl;
++        CUcontext dummy;
++
++        if (CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx)) >= 0) {
++            if (s->d_acc)
++                CHECK_CU(cu->cuMemFree(s->d_acc));
++            if (s->cu_module)
++                CHECK_CU(cu->cuModuleUnload(s->cu_module));
++            CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++        }
++        s->d_acc = 0;
++        s->cu_module = NULL;
++    }
++
++    if (s->stats_file && s->stats_file != stdout)
++        fclose(s->stats_file);
++    s->stats_file = NULL;
++}
++
++static const AVFilterPad psnr_cuda_inputs[] = {
++    { .name = "main",      .type = AVMEDIA_TYPE_VIDEO },
++    { .name = "reference", .type = AVMEDIA_TYPE_VIDEO },
++};
++
++static const AVFilterPad psnr_cuda_outputs[] = {
++    { .name = "default", .type = AVMEDIA_TYPE_VIDEO, .config_props = config_output },
++};
++
++const FFFilter ff_vf_psnr_cuda = {
++    .p.name         = "psnr_cuda",
++    .p.description  = NULL_IF_CONFIG_SMALL("GPU-accelerated PSNR/MSE between two CUDA video streams."),
++    .p.priv_class   = &psnr_cuda_class,
++    .p.flags        = AVFILTER_FLAG_METADATA_ONLY,
++    .preinit        = psnr_cuda_framesync_preinit,
++    .init           = init,
++    .uninit         = uninit,
++    .activate       = activate,
++    .priv_size      = sizeof(PSNRCUDAContext),
++    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++    FILTER_INPUTS(psnr_cuda_inputs),
++    FILTER_OUTPUTS(psnr_cuda_outputs),
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_CUDA),
++};
+diff --git a/libavfilter/vf_psnr_cuda.cu b/libavfilter/vf_psnr_cuda.cu
+new file mode 100644
+index 0000000..15d57c7
+--- /dev/null
++++ b/libavfilter/vf_psnr_cuda.cu
+@@ -0,0 +1,102 @@
++/*
++ * Copyright (c) 2026
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/*
++ * Sum of squared errors between two planes (one colour component).
++ *
++ * Launched once per component. `ref` and `dist` already point at the first
++ * sample of that component (plane base + byte offset). Samples are `bytes`
++ * wide (1 or 2) and `step` bytes apart horizontally, which covers planar,
++ * semi-planar (NV12/P010 chroma) and packed layouts alike. `shift` removes
++ * the unused low bits of MSB-aligned formats such as P010.
++ *
++ * Launch config: block = 32x8 (256 threads), grid-stride loop over the plane.
++ * Result is accumulated into *out with one atomicAdd per block.
++ */
++
++#define BLOCK_THREADS 256
++
++extern "C" {
++
++__global__ void psnr_sse(const unsigned char *ref,
++                         const unsigned char *dist,
++                         int pitch_ref, int pitch_dist,
++                         int width, int height,
++                         int step, int bytes, int shift,
++                         unsigned long long *out)
++{
++    unsigned long long local = 0;
++
++    const int x0 = blockIdx.x * blockDim.x + threadIdx.x;
++    const int y0 = blockIdx.y * blockDim.y + threadIdx.y;
++    const int sx = gridDim.x * blockDim.x;
++    const int sy = gridDim.y * blockDim.y;
++
++    for (int y = y0; y < height; y += sy) {
++        const unsigned char *rr = ref  + (size_t)y * (size_t)pitch_ref;
++        const unsigned char *rd = dist + (size_t)y * (size_t)pitch_dist;
++
++        for (int x = x0; x < width; x += sx) {
++            unsigned int a, b;
++
++            if (bytes == 1) {
++                a = rr[x * step];
++                b = rd[x * step];
++            } else {
++                a = *(const unsigned short *)(rr + x * step);
++                b = *(const unsigned short *)(rd + x * step);
++            }
++
++            a >>= shift;
++            b >>= shift;
++
++            long long d = (long long)a - (long long)b;
++            local += (unsigned long long)(d * d);
++        }
++    }
++
++    /* warp-level reduction */
++    for (int off = 16; off > 0; off >>= 1)
++        local += __shfl_down_sync(0xffffffffu, local, off);
++
++    /* block-level reduction */
++    __shared__ unsigned long long warp_sums[BLOCK_THREADS / 32];
++
++    const int tid  = threadIdx.y * blockDim.x + threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    if (lane == 0)
++        warp_sums[warp] = local;
++    __syncthreads();
++
++    if (warp == 0) {
++        const int nwarps = (blockDim.x * blockDim.y + 31) >> 5;
++        unsigned long long v = lane < nwarps ? warp_sums[lane] : 0ULL;
++
++        for (int off = 16; off > 0; off >>= 1)
++            v += __shfl_down_sync(0xffffffffu, v, off);
++
++        if (lane == 0)
++            atomicAdd(out, v);
++    }
++}
++
++} /* extern "C" */
+diff --git a/libavfilter/vf_ssim_cuda.c b/libavfilter/vf_ssim_cuda.c
+new file mode 100644
+index 0000000..9a357ee
+--- /dev/null
++++ b/libavfilter/vf_ssim_cuda.c
+@@ -0,0 +1,467 @@
++/*
++ * Copyright (c) 2026
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * SSIM between two CUDA video streams, computed on the GPU with the same
++ * 4x4-block / 8x8-window scheme as the software ssim filter, so results are
++ * directly comparable. The main input is passed through unchanged; per-frame
++ * scores go to metadata (lavfi.ssim.*) and an optional stats file.
++ *
++ * Written against FFmpeg 9.1.
++ */
++
++#include <errno.h>
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "libavutil/avstring.h"
++#include "libavutil/common.h"
++#include "libavutil/cuda_check.h"
++#include "libavutil/file_open.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_cuda_internal.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++
++#include "avfilter.h"
++#include "filters.h"
++#include "formats.h"
++#include "framesync.h"
++#include "video.h"
++#include "cuda/load_helper.h"
++
++#define MAX_COMPS 4
++#define TILE      16
++#define DIV_UP(a, b) (((a) + (b) - 1) / (b))
++
++#define CHECK_CU(x) FF_CUDA_CHECK_DL(ctx, cu, x)
++
++extern const unsigned char ff_vf_ssim_cuda_ptx_data[];
++extern const unsigned int  ff_vf_ssim_cuda_ptx_len;
++
++typedef struct CompInfo {
++    int plane;
++    int offset;     /* byte offset of the first sample inside the plane */
++    int step;       /* bytes between horizontally adjacent samples */
++    int bytes;      /* sample width in bytes: 1 or 2 */
++    int w, h;
++    int blocks_w, blocks_h;     /* w>>2, h>>2 */
++    int shift;
++} CompInfo;
++
++typedef struct SSIMCUDAContext {
++    const AVClass *class;
++    FFFrameSync fs;
++
++    char *stats_file_str;
++    FILE *stats_file;
++
++    AVCUDADeviceContext *hwctx;
++    CUmodule    cu_module;
++    CUfunction  cu_blocks;
++    CUfunction  cu_windows;
++    CUdeviceptr d_sums;             /* 4 x uint64 per 4x4 block, sized for the largest component */
++    CUdeviceptr d_acc;              /* MAX_COMPS x double window-score sums */
++
++    int nb_comps;
++    CompInfo comp[MAX_COMPS];
++    double coef[MAX_COMPS];         /* component weight = share of total samples */
++    char comp_name[MAX_COMPS + 1];
++    long long c1, c2;
++
++    double   ssim_sum[MAX_COMPS];
++    double   ssim_total;
++    uint64_t nb_frames;
++} SSIMCUDAContext;
++
++#define OFFSET(x) offsetof(SSIMCUDAContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
++
++static const AVOption ssim_cuda_options[] = {
++    { "stats_file", "Set file where to store per-frame difference information",
++      OFFSET(stats_file_str), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, FLAGS },
++    { "f",          "Set file where to store per-frame difference information",
++      OFFSET(stats_file_str), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, FLAGS },
++    { NULL }
++};
++
++FRAMESYNC_DEFINE_CLASS(ssim_cuda, SSIMCUDAContext, fs);
++
++static double ssim_db(double ssim, double weight)
++{
++    return (fabs(weight - ssim) > 1e-9) ? 10.0 * log10(weight / (weight - ssim)) : INFINITY;
++}
++
++static void set_meta(AVDictionary **md, const char *key, char c, double d)
++{
++    char name[128], val[64];
++
++    snprintf(name, sizeof(name), "%s%c", key, c);
++    if (!c)
++        snprintf(name, sizeof(name), "%s", key);
++    snprintf(val, sizeof(val), "%f", d);
++    av_dict_set(md, name, val, 0);
++}
++
++/* ---- GPU work --------------------------------------------------------- */
++
++static int compute_ssim(AVFilterContext *ctx, const AVFrame *dist,
++                        const AVFrame *ref, double score[MAX_COMPS])
++{
++    SSIMCUDAContext *s = ctx->priv;
++    CudaFunctions *cu  = s->hwctx->internal->cuda_dl;
++    static const uint64_t zeros[MAX_COMPS] = { 0 };   /* all-zero bits == 0.0 */
++    double acc[MAX_COMPS];
++    CUcontext dummy;
++    int ret, c;
++
++    ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++    if (ret < 0)
++        return ret;
++
++    ret = CHECK_CU(cu->cuMemcpyHtoD(s->d_acc, zeros, sizeof(zeros)));
++    if (ret < 0)
++        goto fail;
++
++    for (c = 0; c < s->nb_comps; c++) {
++        const CompInfo *ci = &s->comp[c];
++        CUdeviceptr rp = (CUdeviceptr)(uintptr_t)ref->data[ci->plane]  + ci->offset;
++        CUdeviceptr dp = (CUdeviceptr)(uintptr_t)dist->data[ci->plane] + ci->offset;
++        CUdeviceptr sums = s->d_sums;
++        CUdeviceptr out  = s->d_acc + (CUdeviceptr)c * sizeof(double);
++        int pitch_r = ref->linesize[ci->plane];
++        int pitch_d = dist->linesize[ci->plane];
++        int bw = ci->blocks_w, bh = ci->blocks_h;
++        int step = ci->step, bytes = ci->bytes, shift = ci->shift;
++        long long c1 = s->c1, c2 = s->c2;
++
++        void *args_blocks[]  = { &rp, &dp, &pitch_r, &pitch_d, &bw, &bh,
++                                 &step, &bytes, &shift, &sums };
++        void *args_windows[] = { &sums, &bw, &bh, &c1, &c2, &out };
++
++        ret = CHECK_CU(cu->cuLaunchKernel(s->cu_blocks,
++                                          DIV_UP(bw, TILE), DIV_UP(bh, TILE), 1,
++                                          TILE, TILE, 1, 0,
++                                          s->hwctx->stream, args_blocks, NULL));
++        if (ret < 0)
++            goto fail;
++
++        ret = CHECK_CU(cu->cuLaunchKernel(s->cu_windows,
++                                          DIV_UP(bw - 1, TILE), DIV_UP(bh - 1, TILE), 1,
++                                          TILE, TILE, 1, 0,
++                                          s->hwctx->stream, args_windows, NULL));
++        if (ret < 0)
++            goto fail;
++    }
++
++    ret = CHECK_CU(cu->cuStreamSynchronize(s->hwctx->stream));
++    if (ret < 0)
++        goto fail;
++
++    ret = CHECK_CU(cu->cuMemcpyDtoH(acc, s->d_acc, sizeof(acc)));
++    if (ret < 0)
++        goto fail;
++
++    for (c = 0; c < s->nb_comps; c++)
++        score[c] = acc[c] / ((double)(s->comp[c].blocks_w - 1) *
++                             (double)(s->comp[c].blocks_h - 1));
++
++fail:
++    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++    return ret;
++}
++
++static int do_ssim(FFFrameSync *fs)
++{
++    AVFilterContext *ctx = fs->parent;
++    SSIMCUDAContext *s   = ctx->priv;
++    AVFrame *main, *ref;
++    double score[MAX_COMPS] = { 0 }, all = 0.0;
++    int ret, c;
++
++    ret = ff_framesync_dualinput_get(fs, &main, &ref);
++    if (ret < 0)
++        return ret;
++    if (ctx->is_disabled || !ref)
++        return ff_filter_frame(ctx->outputs[0], main);
++
++    ret = compute_ssim(ctx, main, ref, score);
++    if (ret < 0) {
++        av_frame_free(&main);
++        return ret;
++    }
++
++    s->nb_frames++;
++    for (c = 0; c < s->nb_comps; c++) {
++        all += s->coef[c] * score[c];
++        s->ssim_sum[c] += score[c];
++    }
++    s->ssim_total += all;
++
++    for (c = 0; c < s->nb_comps; c++)
++        set_meta(&main->metadata, "lavfi.ssim.", s->comp_name[c], score[c]);
++    set_meta(&main->metadata, "lavfi.ssim.All", 0, all);
++    set_meta(&main->metadata, "lavfi.ssim.dB",  0, ssim_db(all, 1.0));
++
++    if (s->stats_file) {
++        fprintf(s->stats_file, "n:%"PRId64" ", (int64_t)s->nb_frames);
++        for (c = 0; c < s->nb_comps; c++)
++            fprintf(s->stats_file, "%c:%f ", s->comp_name[c], score[c]);
++        fprintf(s->stats_file, "All:%f (%f)\n", all, ssim_db(all, 1.0));
++    }
++
++    return ff_filter_frame(ctx->outputs[0], main);
++}
++
++/* ---- filter plumbing -------------------------------------------------- */
++
++static av_cold int init(AVFilterContext *ctx)
++{
++    SSIMCUDAContext *s = ctx->priv;
++
++    if (s->stats_file_str) {
++        if (!strcmp(s->stats_file_str, "-")) {
++            s->stats_file = stdout;
++        } else {
++            s->stats_file = avpriv_fopen_utf8(s->stats_file_str, "w");
++            if (!s->stats_file) {
++                int err = AVERROR(errno);
++                av_log(ctx, AV_LOG_ERROR, "Could not open stats file %s: %s\n",
++                       s->stats_file_str, av_err2str(err));
++                return err;
++            }
++        }
++    }
++    return 0;
++}
++
++static int config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx  = outlink->src;
++    SSIMCUDAContext *s    = ctx->priv;
++    AVFilterLink *mainlnk = ctx->inputs[0];
++    AVFilterLink *reflnk  = ctx->inputs[1];
++    FilterLink *mainl     = ff_filter_link(mainlnk);
++    FilterLink *refl      = ff_filter_link(reflnk);
++    FilterLink *outl      = ff_filter_link(outlink);
++    AVBufferRef *main_ref = mainl->hw_frames_ctx;
++    AVBufferRef *ref_ref  = refl->hw_frames_ctx;
++    AVHWFramesContext *mfc, *rfc;
++    const AVPixFmtDescriptor *desc;
++    CudaFunctions *cu;
++    CUcontext dummy;
++    size_t max_blocks = 0;
++    double max_val, total = 0.0;
++    int ret, c;
++
++    if (!main_ref || !ref_ref) {
++        av_log(ctx, AV_LOG_ERROR, "Both inputs must be CUDA hardware frames.\n");
++        return AVERROR(EINVAL);
++    }
++    mfc = (AVHWFramesContext *)main_ref->data;
++    rfc = (AVHWFramesContext *)ref_ref->data;
++
++    if (mfc->sw_format != rfc->sw_format) {
++        av_log(ctx, AV_LOG_ERROR,
++               "Input pixel formats differ (%s vs %s); convert one with scale_cuda.\n",
++               av_get_pix_fmt_name(mfc->sw_format),
++               av_get_pix_fmt_name(rfc->sw_format));
++        return AVERROR(EINVAL);
++    }
++    if (mainlnk->w != reflnk->w || mainlnk->h != reflnk->h) {
++        av_log(ctx, AV_LOG_ERROR, "Input sizes differ (%dx%d vs %dx%d).\n",
++               mainlnk->w, mainlnk->h, reflnk->w, reflnk->h);
++        return AVERROR(EINVAL);
++    }
++
++    s->hwctx = mfc->device_ctx->hwctx;
++    if (((AVCUDADeviceContext *)rfc->device_ctx->hwctx)->cuda_ctx != s->hwctx->cuda_ctx) {
++        av_log(ctx, AV_LOG_ERROR, "Inputs live on different CUDA contexts.\n");
++        return AVERROR(EINVAL);
++    }
++
++    desc = av_pix_fmt_desc_get(mfc->sw_format);
++    if (!desc || desc->nb_components > MAX_COMPS ||
++        (desc->flags & (AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_FLOAT))) {
++        av_log(ctx, AV_LOG_ERROR, "Unsupported pixel format %s.\n",
++               av_get_pix_fmt_name(mfc->sw_format));
++        return AVERROR(EINVAL);
++    }
++
++    s->nb_comps = desc->nb_components;
++    snprintf(s->comp_name, sizeof(s->comp_name), "%s",
++             (desc->flags & AV_PIX_FMT_FLAG_RGB) ? "RGBA" : "YUVA");
++    s->comp_name[s->nb_comps] = '\0';
++
++    for (c = 0; c < s->nb_comps; c++) {
++        const AVComponentDescriptor *cd = &desc->comp[c];
++        CompInfo *ci = &s->comp[c];
++        int chroma = (c == 1 || c == 2);
++
++        ci->plane  = cd->plane;
++        ci->offset = cd->offset;
++        ci->step   = cd->step;
++        ci->shift  = cd->shift;
++        ci->bytes  = (cd->depth + cd->shift > 8) ? 2 : 1;
++        ci->w      = chroma ? AV_CEIL_RSHIFT(mainlnk->w, desc->log2_chroma_w) : mainlnk->w;
++        ci->h      = chroma ? AV_CEIL_RSHIFT(mainlnk->h, desc->log2_chroma_h) : mainlnk->h;
++        ci->blocks_w = ci->w >> 2;
++        ci->blocks_h = ci->h >> 2;
++
++        if (ci->blocks_w < 2 || ci->blocks_h < 2) {
++            av_log(ctx, AV_LOG_ERROR,
++                   "Component %c is too small for SSIM (%dx%d, need at least 8x8).\n",
++                   s->comp_name[c], ci->w, ci->h);
++            return AVERROR(EINVAL);
++        }
++        max_blocks = FFMAX(max_blocks, (size_t)ci->blocks_w * ci->blocks_h);
++        total += (double)ci->w * ci->h;
++    }
++    for (c = 0; c < s->nb_comps; c++)
++        s->coef[c] = (double)s->comp[c].w * s->comp[c].h / total;
++
++    /* like the software filter, the constants come from component 0's depth */
++    max_val = (double)((1 << desc->comp[0].depth) - 1);
++    s->c1 = (long long)(.01 * .01 * max_val * max_val * 64 + .5);
++    s->c2 = (long long)(.03 * .03 * max_val * max_val * 64 * 63 + .5);
++
++    /* load kernels + allocate device buffers once */
++    if (!s->cu_module) {
++        cu = s->hwctx->internal->cuda_dl;
++
++        ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++        if (ret < 0)
++            return ret;
++
++        ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
++                                  ff_vf_ssim_cuda_ptx_data, ff_vf_ssim_cuda_ptx_len);
++        if (ret >= 0)
++            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_blocks, s->cu_module, "ssim_blocks"));
++        if (ret >= 0)
++            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_windows, s->cu_module, "ssim_windows"));
++        if (ret >= 0)
++            ret = CHECK_CU(cu->cuMemAlloc(&s->d_acc, MAX_COMPS * sizeof(double)));
++        if (ret >= 0)
++            ret = CHECK_CU(cu->cuMemAlloc(&s->d_sums, max_blocks * 4 * sizeof(uint64_t)));
++
++        CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++        if (ret < 0)
++            return ret;
++    }
++
++    /* output mirrors the main input */
++    outlink->w = mainlnk->w;
++    outlink->h = mainlnk->h;
++    outlink->sample_aspect_ratio = mainlnk->sample_aspect_ratio;
++    outlink->time_base = mainlnk->time_base;
++    outl->frame_rate = mainl->frame_rate;
++
++    av_buffer_unref(&outl->hw_frames_ctx);
++    outl->hw_frames_ctx = av_buffer_ref(main_ref);
++    if (!outl->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++
++    ret = ff_framesync_init_dualinput(&s->fs, ctx);
++    if (ret < 0)
++        return ret;
++    s->fs.on_event = do_ssim;
++
++    ret = ff_framesync_configure(&s->fs);
++    if (ret < 0)
++        return ret;
++
++    outlink->time_base = s->fs.time_base;
++    return 0;
++}
++
++static int activate(AVFilterContext *ctx)
++{
++    SSIMCUDAContext *s = ctx->priv;
++    return ff_framesync_activate(&s->fs);
++}
++
++static av_cold void uninit(AVFilterContext *ctx)
++{
++    SSIMCUDAContext *s = ctx->priv;
++    int c;
++
++    if (s->nb_frames > 0) {
++        char buf[256] = "";
++        double n = (double)s->nb_frames;
++
++        for (c = 0; c < s->nb_comps; c++)
++            av_strlcatf(buf, sizeof(buf), " %c:%f (%f)", s->comp_name[c],
++                        s->ssim_sum[c] / n, ssim_db(s->ssim_sum[c], n));
++        av_log(ctx, AV_LOG_INFO, "SSIM%s All:%f (%f)\n", buf,
++               s->ssim_total / n, ssim_db(s->ssim_total, n));
++    }
++
++    ff_framesync_uninit(&s->fs);
++
++    if (s->hwctx && (s->cu_module || s->d_acc || s->d_sums)) {
++        CudaFunctions *cu = s->hwctx->internal->cuda_dl;
++        CUcontext dummy;
++
++        if (CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx)) >= 0) {
++            if (s->d_acc)
++                CHECK_CU(cu->cuMemFree(s->d_acc));
++            if (s->d_sums)
++                CHECK_CU(cu->cuMemFree(s->d_sums));
++            if (s->cu_module)
++                CHECK_CU(cu->cuModuleUnload(s->cu_module));
++            CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++        }
++        s->d_acc = s->d_sums = 0;
++        s->cu_module = NULL;
++    }
++
++    if (s->stats_file && s->stats_file != stdout)
++        fclose(s->stats_file);
++    s->stats_file = NULL;
++}
++
++static const AVFilterPad ssim_cuda_inputs[] = {
++    { .name = "main",      .type = AVMEDIA_TYPE_VIDEO },
++    { .name = "reference", .type = AVMEDIA_TYPE_VIDEO },
++};
++
++static const AVFilterPad ssim_cuda_outputs[] = {
++    { .name = "default", .type = AVMEDIA_TYPE_VIDEO, .config_props = config_output },
++};
++
++const FFFilter ff_vf_ssim_cuda = {
++    .p.name         = "ssim_cuda",
++    .p.description  = NULL_IF_CONFIG_SMALL("GPU-accelerated SSIM between two CUDA video streams."),
++    .p.priv_class   = &ssim_cuda_class,
++    .p.flags        = AVFILTER_FLAG_METADATA_ONLY,
++    .preinit        = ssim_cuda_framesync_preinit,
++    .init           = init,
++    .uninit         = uninit,
++    .activate       = activate,
++    .priv_size      = sizeof(SSIMCUDAContext),
++    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++    FILTER_INPUTS(ssim_cuda_inputs),
++    FILTER_OUTPUTS(ssim_cuda_outputs),
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_CUDA),
++};
+diff --git a/libavfilter/vf_ssim_cuda.cu b/libavfilter/vf_ssim_cuda.cu
+new file mode 100644
+index 0000000..5e8f6f5
+--- /dev/null
++++ b/libavfilter/vf_ssim_cuda.cu
+@@ -0,0 +1,155 @@
++/*
++ * Copyright (c) 2026
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/*
++ * SSIM on the GPU, following the algorithm of the software `ssim` filter:
++ *
++ *   1. The plane is cut into non-overlapping 4x4 blocks (width>>2 by height>>2).
++ *      For each block: sum(a), sum(b), sum(a*a + b*b), sum(a*b).
++ *   2. Each SSIM window is an 8x8 area made of 2x2 neighbouring blocks, so
++ *      windows overlap with a stride of 4 pixels.
++ *   3. The per-window scores are summed; the host divides by the window count.
++ *
++ * Two kernels, launched once per colour component:
++ *   ssim_blocks  - one thread per 4x4 block, writes 4 x uint64 to `sums`
++ *   ssim_windows - one thread per window, reduces scores into *out (double)
++ */
++
++#define BLOCK_THREADS 256
++
++extern "C" {
++
++__global__ void ssim_blocks(const unsigned char *ref,
++                            const unsigned char *dist,
++                            int pitch_ref, int pitch_dist,
++                            int blocks_w, int blocks_h,
++                            int step, int bytes, int shift,
++                            unsigned long long *sums)
++{
++    const int bx = blockIdx.x * blockDim.x + threadIdx.x;
++    const int by = blockIdx.y * blockDim.y + threadIdx.y;
++
++    if (bx >= blocks_w || by >= blocks_h)
++        return;
++
++    unsigned long long s1 = 0, s2 = 0, ss = 0, s12 = 0;
++
++    for (int y = 0; y < 4; y++) {
++        const unsigned char *rr = ref  + (size_t)(by * 4 + y) * (size_t)pitch_ref;
++        const unsigned char *rd = dist + (size_t)(by * 4 + y) * (size_t)pitch_dist;
++
++        for (int x = 0; x < 4; x++) {
++            const int px = (bx * 4 + x) * step;
++            unsigned int a, b;
++
++            if (bytes == 1) {
++                a = rr[px];
++                b = rd[px];
++            } else {
++                a = *(const unsigned short *)(rr + px);
++                b = *(const unsigned short *)(rd + px);
++            }
++            a >>= shift;
++            b >>= shift;
++
++            s1  += a;
++            s2  += b;
++            ss  += (unsigned long long)a * a + (unsigned long long)b * b;
++            s12 += (unsigned long long)a * b;
++        }
++    }
++
++    unsigned long long *o = sums + ((size_t)by * blocks_w + bx) * 4;
++    o[0] = s1;
++    o[1] = s2;
++    o[2] = ss;
++    o[3] = s12;
++}
++
++/* portable double atomicAdd (native version needs sm_60+) */
++__device__ static void atomic_add_double(double *addr, double v)
++{
++    unsigned long long *a = (unsigned long long *)addr;
++    unsigned long long old = *a, assumed;
++
++    do {
++        assumed = old;
++        old = atomicCAS(a, assumed,
++                        __double_as_longlong(v + __longlong_as_double(assumed)));
++    } while (assumed != old);
++}
++
++__global__ void ssim_windows(const unsigned long long *sums,
++                             int blocks_w, int blocks_h,
++                             long long c1, long long c2,
++                             double *out)
++{
++    const int wx = blockIdx.x * blockDim.x + threadIdx.x;
++    const int wy = blockIdx.y * blockDim.y + threadIdx.y;
++    const int nwx = blocks_w - 1;
++    const int nwy = blocks_h - 1;
++
++    double score = 0.0;
++
++    if (wx < nwx && wy < nwy) {
++        const unsigned long long *p00 = sums + ((size_t)wy * blocks_w + wx) * 4;
++        const unsigned long long *p01 = p00 + 4;
++        const unsigned long long *p10 = p00 + (size_t)blocks_w * 4;
++        const unsigned long long *p11 = p10 + 4;
++
++        const long long s1  = (long long)(p00[0] + p01[0] + p10[0] + p11[0]);
++        const long long s2  = (long long)(p00[1] + p01[1] + p10[1] + p11[1]);
++        const long long ss  = (long long)(p00[2] + p01[2] + p10[2] + p11[2]);
++        const long long s12 = (long long)(p00[3] + p01[3] + p10[3] + p11[3]);
++
++        const long long vars  = ss  * 64 - s1 * s1 - s2 * s2;
++        const long long covar = s12 * 64 - s1 * s2;
++
++        score = ((double)(2 * s1 * s2 + c1) * (double)(2 * covar + c2))
++              / ((double)(s1 * s1 + s2 * s2 + c1) * (double)(vars + c2));
++    }
++
++    /* warp-level reduction */
++    for (int off = 16; off > 0; off >>= 1)
++        score += __shfl_down_sync(0xffffffffu, score, off);
++
++    __shared__ double warp_sums[BLOCK_THREADS / 32];
++
++    const int tid  = threadIdx.y * blockDim.x + threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    if (lane == 0)
++        warp_sums[warp] = score;
++    __syncthreads();
++
++    if (warp == 0) {
++        const int nwarps = (blockDim.x * blockDim.y + 31) >> 5;
++        double v = lane < nwarps ? warp_sums[lane] : 0.0;
++
++        for (int off = 16; off > 0; off >>= 1)
++            v += __shfl_down_sync(0xffffffffu, v, off);
++
++        if (lane == 0)
++            atomic_add_double(out, v);
++    }
++}
++
++} /* extern "C" */
