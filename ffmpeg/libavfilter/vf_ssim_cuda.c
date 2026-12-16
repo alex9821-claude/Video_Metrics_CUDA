@@ -53,6 +53,8 @@
 
 #define MAX_COMPS 4
 #define TILE      16
+#define MAX_GRID  16    /* blocks per dimension for the grid-stride window kernel */
+#define SSIM_FIXED_ONE 4294967296.0     /* 2^32, matches SSIM_FIXED_BITS in the kernel */
 #define DIV_UP(a, b) (((a) + (b) - 1) / (b))
 
 #define CHECK_CU(x) FF_CUDA_CHECK_DL(ctx, cu, x)
@@ -82,7 +84,7 @@ typedef struct SSIMCUDAContext {
     CUfunction  cu_blocks;
     CUfunction  cu_windows;
     CUdeviceptr d_sums;             /* 4 x uint64 per 4x4 block, sized for the largest component */
-    CUdeviceptr d_acc;              /* MAX_COMPS x double window-score sums */
+    CUdeviceptr d_acc;              /* MAX_COMPS x int64 fixed-point (2^-32) window-score sums */
 
     int nb_comps;
     CompInfo comp[MAX_COMPS];
@@ -131,8 +133,8 @@ static int compute_ssim(AVFilterContext *ctx, const AVFrame *dist,
 {
     SSIMCUDAContext *s = ctx->priv;
     CudaFunctions *cu  = s->hwctx->internal->cuda_dl;
-    static const uint64_t zeros[MAX_COMPS] = { 0 };   /* all-zero bits == 0.0 */
-    double acc[MAX_COMPS];
+    static const uint64_t zeros[MAX_COMPS] = { 0 };
+    int64_t acc[MAX_COMPS];
     CUcontext dummy;
     int ret, c;
 
@@ -149,7 +151,7 @@ static int compute_ssim(AVFilterContext *ctx, const AVFrame *dist,
         CUdeviceptr rp = (CUdeviceptr)(uintptr_t)ref->data[ci->plane]  + ci->offset;
         CUdeviceptr dp = (CUdeviceptr)(uintptr_t)dist->data[ci->plane] + ci->offset;
         CUdeviceptr sums = s->d_sums;
-        CUdeviceptr out  = s->d_acc + (CUdeviceptr)c * sizeof(double);
+        CUdeviceptr out  = s->d_acc + (CUdeviceptr)c * sizeof(uint64_t);
         int pitch_r = ref->linesize[ci->plane];
         int pitch_d = dist->linesize[ci->plane];
         int bw = ci->blocks_w, bh = ci->blocks_h;
@@ -158,7 +160,10 @@ static int compute_ssim(AVFilterContext *ctx, const AVFrame *dist,
 
         void *args_blocks[]  = { &rp, &dp, &pitch_r, &pitch_d, &bw, &bh,
                                  &step, &bytes, &shift, &sums };
-        void *args_windows[] = { &sums, &bw, &bh, &c1, &c2, &out };
+        int wgx = FFMIN(DIV_UP(bw - 1, TILE), MAX_GRID);
+        int wgy = FFMIN(DIV_UP(bh - 1, TILE), MAX_GRID);
+        int stride_x = wgx * TILE, stride_y = wgy * TILE;
+        void *args_windows[] = { &sums, &bw, &bh, &c1, &c2, &stride_x, &stride_y, &out };
 
         ret = CHECK_CU(cu->cuLaunchKernel(s->cu_blocks,
                                           DIV_UP(bw, TILE), DIV_UP(bh, TILE), 1,
@@ -168,7 +173,7 @@ static int compute_ssim(AVFilterContext *ctx, const AVFrame *dist,
             goto fail;
 
         ret = CHECK_CU(cu->cuLaunchKernel(s->cu_windows,
-                                          DIV_UP(bw - 1, TILE), DIV_UP(bh - 1, TILE), 1,
+                                          wgx, wgy, 1,
                                           TILE, TILE, 1, 0,
                                           s->hwctx->stream, args_windows, NULL));
         if (ret < 0)
@@ -184,8 +189,9 @@ static int compute_ssim(AVFilterContext *ctx, const AVFrame *dist,
         goto fail;
 
     for (c = 0; c < s->nb_comps; c++)
-        score[c] = acc[c] / ((double)(s->comp[c].blocks_w - 1) *
-                             (double)(s->comp[c].blocks_h - 1));
+        score[c] = (double)acc[c] / SSIM_FIXED_ONE /
+                   ((double)(s->comp[c].blocks_w - 1) *
+                    (double)(s->comp[c].blocks_h - 1));
 
 fail:
     CHECK_CU(cu->cuCtxPopCurrent(&dummy));
@@ -361,7 +367,7 @@ static int config_output(AVFilterLink *outlink)
         if (ret >= 0)
             ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_windows, s->cu_module, "ssim_windows"));
         if (ret >= 0)
-            ret = CHECK_CU(cu->cuMemAlloc(&s->d_acc, MAX_COMPS * sizeof(double)));
+            ret = CHECK_CU(cu->cuMemAlloc(&s->d_acc, MAX_COMPS * sizeof(uint64_t)));
         if (ret >= 0)
             ret = CHECK_CU(cu->cuMemAlloc(&s->d_sums, max_blocks * 4 * sizeof(uint64_t)));
 

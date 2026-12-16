@@ -54,7 +54,7 @@
 #define MAX_COMPS 4
 #define BLOCK_X   32
 #define BLOCK_Y   8
-#define MAX_GRID  64
+#define MAX_GRID  16    /* blocks per dimension; kernels are grid-stride */
 #define DIV_UP(a, b) (((a) + (b) - 1) / (b))
 
 #define CHECK_CU(x) FF_CUDA_CHECK_DL(ctx, cu, x)
@@ -157,8 +157,9 @@ static int compute_sse(AVFilterContext *ctx, const AVFrame *dist,
         int step = ci->step, bytes = ci->bytes, shift = ci->shift;
         int gx = FFMIN(DIV_UP(w, BLOCK_X), MAX_GRID);
         int gy = FFMIN(DIV_UP(h, BLOCK_Y), MAX_GRID);
+        int stride_x = gx * BLOCK_X, stride_y = gy * BLOCK_Y;
         void *args[] = { &rp, &dp, &pitch_r, &pitch_d, &w, &h,
-                         &step, &bytes, &shift, &out };
+                         &step, &bytes, &shift, &stride_x, &stride_y, &out };
 
         ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func, gx, gy, 1,
                                           BLOCK_X, BLOCK_Y, 1, 0,

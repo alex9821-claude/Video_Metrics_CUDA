@@ -29,10 +29,16 @@
  *
  * Two kernels, launched once per colour component:
  *   ssim_blocks  - one thread per 4x4 block, writes 4 x uint64 to `sums`
- *   ssim_windows - one thread per window, reduces scores into *out (double)
+ *   ssim_windows - grid-stride over windows, adds a fixed-point sum to *out
+ *
+ * Portable on purpose (see vf_psnr_cuda.cu): no __shared__, shuffles, gridDim,
+ * size_t or double atomics, so it builds with nvcc and with FFmpeg's clang
+ * (--enable-cuda-llvm). Window scores are accumulated as signed fixed point
+ * with SSIM_FIXED_BITS fractional bits (2^-32 resolution) in an unsigned
+ * 64-bit counter; two's complement wrap-around handles negative scores.
  */
 
-#define BLOCK_THREADS 256
+#define SSIM_FIXED_BITS 32
 
 extern "C" {
 
@@ -52,8 +58,8 @@ __global__ void ssim_blocks(const unsigned char *ref,
     unsigned long long s1 = 0, s2 = 0, ss = 0, s12 = 0;
 
     for (int y = 0; y < 4; y++) {
-        const unsigned char *rr = ref  + (size_t)(by * 4 + y) * (size_t)pitch_ref;
-        const unsigned char *rd = dist + (size_t)(by * 4 + y) * (size_t)pitch_dist;
+        const unsigned char *rr = ref  + (long long)(by * 4 + y) * pitch_ref;
+        const unsigned char *rd = dist + (long long)(by * 4 + y) * pitch_dist;
 
         for (int x = 0; x < 4; x++) {
             const int px = (bx * 4 + x) * step;
@@ -76,80 +82,50 @@ __global__ void ssim_blocks(const unsigned char *ref,
         }
     }
 
-    unsigned long long *o = sums + ((size_t)by * blocks_w + bx) * 4;
+    unsigned long long *o = sums + ((long long)by * blocks_w + bx) * 4;
     o[0] = s1;
     o[1] = s2;
     o[2] = ss;
     o[3] = s12;
 }
 
-/* portable double atomicAdd (native version needs sm_60+) */
-__device__ static void atomic_add_double(double *addr, double v)
-{
-    unsigned long long *a = (unsigned long long *)addr;
-    unsigned long long old = *a, assumed;
-
-    do {
-        assumed = old;
-        old = atomicCAS(a, assumed,
-                        __double_as_longlong(v + __longlong_as_double(assumed)));
-    } while (assumed != old);
-}
-
 __global__ void ssim_windows(const unsigned long long *sums,
                              int blocks_w, int blocks_h,
                              long long c1, long long c2,
-                             double *out)
+                             int stride_x, int stride_y,
+                             unsigned long long *out)
 {
-    const int wx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int wy = blockIdx.y * blockDim.y + threadIdx.y;
     const int nwx = blocks_w - 1;
     const int nwy = blocks_h - 1;
+    const int x0  = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y0  = blockIdx.y * blockDim.y + threadIdx.y;
 
-    double score = 0.0;
+    long long acc = 0;
 
-    if (wx < nwx && wy < nwy) {
-        const unsigned long long *p00 = sums + ((size_t)wy * blocks_w + wx) * 4;
-        const unsigned long long *p01 = p00 + 4;
-        const unsigned long long *p10 = p00 + (size_t)blocks_w * 4;
-        const unsigned long long *p11 = p10 + 4;
+    for (int wy = y0; wy < nwy; wy += stride_y) {
+        for (int wx = x0; wx < nwx; wx += stride_x) {
+            const unsigned long long *p00 = sums + ((long long)wy * blocks_w + wx) * 4;
+            const unsigned long long *p01 = p00 + 4;
+            const unsigned long long *p10 = p00 + (long long)blocks_w * 4;
+            const unsigned long long *p11 = p10 + 4;
 
-        const long long s1  = (long long)(p00[0] + p01[0] + p10[0] + p11[0]);
-        const long long s2  = (long long)(p00[1] + p01[1] + p10[1] + p11[1]);
-        const long long ss  = (long long)(p00[2] + p01[2] + p10[2] + p11[2]);
-        const long long s12 = (long long)(p00[3] + p01[3] + p10[3] + p11[3]);
+            const long long s1  = (long long)(p00[0] + p01[0] + p10[0] + p11[0]);
+            const long long s2  = (long long)(p00[1] + p01[1] + p10[1] + p11[1]);
+            const long long ss  = (long long)(p00[2] + p01[2] + p10[2] + p11[2]);
+            const long long s12 = (long long)(p00[3] + p01[3] + p10[3] + p11[3]);
 
-        const long long vars  = ss  * 64 - s1 * s1 - s2 * s2;
-        const long long covar = s12 * 64 - s1 * s2;
+            const long long vars  = ss  * 64 - s1 * s1 - s2 * s2;
+            const long long covar = s12 * 64 - s1 * s2;
 
-        score = ((double)(2 * s1 * s2 + c1) * (double)(2 * covar + c2))
-              / ((double)(s1 * s1 + s2 * s2 + c1) * (double)(vars + c2));
+            const double score = ((double)(2 * s1 * s2 + c1) * (double)(2 * covar + c2))
+                               / ((double)(s1 * s1 + s2 * s2 + c1) * (double)(vars + c2));
+
+            acc += (long long)(score * 4294967296.0);   /* 2^SSIM_FIXED_BITS */
+        }
     }
 
-    /* warp-level reduction */
-    for (int off = 16; off > 0; off >>= 1)
-        score += __shfl_down_sync(0xffffffffu, score, off);
-
-    __shared__ double warp_sums[BLOCK_THREADS / 32];
-
-    const int tid  = threadIdx.y * blockDim.x + threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-
-    if (lane == 0)
-        warp_sums[warp] = score;
-    __syncthreads();
-
-    if (warp == 0) {
-        const int nwarps = (blockDim.x * blockDim.y + 31) >> 5;
-        double v = lane < nwarps ? warp_sums[lane] : 0.0;
-
-        for (int off = 16; off > 0; off >>= 1)
-            v += __shfl_down_sync(0xffffffffu, v, off);
-
-        if (lane == 0)
-            atomic_add_double(out, v);
-    }
+    if (acc)
+        atomicAdd(out, (unsigned long long)acc);
 }
 
 } /* extern "C" */

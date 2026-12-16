@@ -27,11 +27,12 @@
  * semi-planar (NV12/P010 chroma) and packed layouts alike. `shift` removes
  * the unused low bits of MSB-aligned formats such as P010.
  *
- * Launch config: block = 32x8 (256 threads), grid-stride loop over the plane.
- * Result is accumulated into *out with one atomicAdd per block.
+ * Portable on purpose: it only uses threadIdx/blockIdx/blockDim and a global
+ * atomicAdd, so it builds with both --enable-cuda-nvcc and --enable-cuda-llvm
+ * (FFmpeg's clang CUDA mode has no __shared__, warp shuffles or gridDim).
+ * The grid is kept small (see MAX_GRID in the host code); every thread walks
+ * the plane with a grid-stride loop and does a single atomicAdd at the end.
  */
-
-#define BLOCK_THREADS 256
 
 extern "C" {
 
@@ -40,20 +41,19 @@ __global__ void psnr_sse(const unsigned char *ref,
                          int pitch_ref, int pitch_dist,
                          int width, int height,
                          int step, int bytes, int shift,
+                         int stride_x, int stride_y,
                          unsigned long long *out)
 {
     unsigned long long local = 0;
 
     const int x0 = blockIdx.x * blockDim.x + threadIdx.x;
     const int y0 = blockIdx.y * blockDim.y + threadIdx.y;
-    const int sx = gridDim.x * blockDim.x;
-    const int sy = gridDim.y * blockDim.y;
 
-    for (int y = y0; y < height; y += sy) {
-        const unsigned char *rr = ref  + (size_t)y * (size_t)pitch_ref;
-        const unsigned char *rd = dist + (size_t)y * (size_t)pitch_dist;
+    for (int y = y0; y < height; y += stride_y) {
+        const unsigned char *rr = ref  + (long long)y * pitch_ref;
+        const unsigned char *rd = dist + (long long)y * pitch_dist;
 
-        for (int x = x0; x < width; x += sx) {
+        for (int x = x0; x < width; x += stride_x) {
             unsigned int a, b;
 
             if (bytes == 1) {
@@ -72,31 +72,8 @@ __global__ void psnr_sse(const unsigned char *ref,
         }
     }
 
-    /* warp-level reduction */
-    for (int off = 16; off > 0; off >>= 1)
-        local += __shfl_down_sync(0xffffffffu, local, off);
-
-    /* block-level reduction */
-    __shared__ unsigned long long warp_sums[BLOCK_THREADS / 32];
-
-    const int tid  = threadIdx.y * blockDim.x + threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-
-    if (lane == 0)
-        warp_sums[warp] = local;
-    __syncthreads();
-
-    if (warp == 0) {
-        const int nwarps = (blockDim.x * blockDim.y + 31) >> 5;
-        unsigned long long v = lane < nwarps ? warp_sums[lane] : 0ULL;
-
-        for (int off = 16; off > 0; off >>= 1)
-            v += __shfl_down_sync(0xffffffffu, v, off);
-
-        if (lane == 0)
-            atomicAdd(out, v);
-    }
+    if (local)
+        atomicAdd(out, local);
 }
 
 } /* extern "C" */

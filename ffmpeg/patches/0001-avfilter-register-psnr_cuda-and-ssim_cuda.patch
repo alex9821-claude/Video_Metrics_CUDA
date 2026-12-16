@@ -1,0 +1,57 @@
+diff --git a/configure b/configure
+index f5e1fbb..ba61b16 100755
+--- a/configure
++++ b/configure
+@@ -3555,6 +3555,10 @@ transpose_cuda_filter_deps="ffnvcodec"
+ transpose_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ overlay_cuda_filter_deps="ffnvcodec"
+ overlay_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
++psnr_cuda_filter_deps="ffnvcodec"
++psnr_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
++ssim_cuda_filter_deps="ffnvcodec"
++ssim_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ pad_cuda_filter_deps="ffnvcodec"
+ pad_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ 
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+index e00652e..8ea08bf 100644
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -454,6 +454,8 @@ OBJS-$(CONFIG_PROCAMP_VAAPI_FILTER)          += vf_procamp_vaapi.o vaapi_vpp.o
+ OBJS-$(CONFIG_PROGRAM_OPENCL_FILTER)         += vf_program_opencl.o opencl.o framesync.o
+ OBJS-$(CONFIG_PSEUDOCOLOR_FILTER)            += vf_pseudocolor.o
+ OBJS-$(CONFIG_PSNR_FILTER)                   += vf_psnr.o framesync.o psnr.o
++OBJS-$(CONFIG_PSNR_CUDA_FILTER)              += vf_psnr_cuda.o framesync.o vf_psnr_cuda.ptx.o \
++                                                cuda/load_helper.o
+ OBJS-$(CONFIG_PULLUP_FILTER)                 += vf_pullup.o
+ OBJS-$(CONFIG_QP_FILTER)                     += vf_qp.o
+ OBJS-$(CONFIG_QUIRC_FILTER)                  += vf_quirc.o
+@@ -520,6 +522,8 @@ OBJS-$(CONFIG_SPP_FILTER)                    += vf_spp.o qp_table.o
+ OBJS-$(CONFIG_SR_FILTER)                     += vf_sr.o
+ OBJS-$(CONFIG_SR_AMF_FILTER)                 += vf_sr_amf.o scale_eval.o vf_amf_common.o
+ OBJS-$(CONFIG_SSIM_FILTER)                   += vf_ssim.o framesync.o
++OBJS-$(CONFIG_SSIM_CUDA_FILTER)              += vf_ssim_cuda.o framesync.o vf_ssim_cuda.ptx.o \
++                                                cuda/load_helper.o
+ OBJS-$(CONFIG_SSIM360_FILTER)                += vf_ssim360.o framesync.o
+ OBJS-$(CONFIG_STEREO3D_FILTER)               += vf_stereo3d.o
+ OBJS-$(CONFIG_STREAMSELECT_FILTER)           += f_streamselect.o framesync.o
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+index 931ac84..6af5eb3 100644
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -424,6 +424,7 @@ extern const FFFilter ff_vf_procamp_vaapi;
+ extern const FFFilter ff_vf_program_opencl;
+ extern const FFFilter ff_vf_pseudocolor;
+ extern const FFFilter ff_vf_psnr;
++extern const FFFilter ff_vf_psnr_cuda;
+ extern const FFFilter ff_vf_pullup;
+ extern const FFFilter ff_vf_qp;
+ extern const FFFilter ff_vf_qrencode;
+@@ -490,6 +491,7 @@ extern const FFFilter ff_vf_split;
+ extern const FFFilter ff_vf_spp;
+ extern const FFFilter ff_vf_sr;
+ extern const FFFilter ff_vf_ssim;
++extern const FFFilter ff_vf_ssim_cuda;
+ extern const FFFilter ff_vf_ssim360;
+ extern const FFFilter ff_vf_stereo3d;
+ extern const FFFilter ff_vf_streamselect;
