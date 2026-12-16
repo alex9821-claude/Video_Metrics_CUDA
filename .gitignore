@@ -3,3 +3,4 @@ build-cpu/
 cuda_metrics
 libvmaf-install/
 vmaf-src/
+.*/
