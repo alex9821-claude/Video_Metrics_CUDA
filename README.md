@@ -1,4 +1,4 @@
-# Video_Metrics_CUDA
+# Video Metrics CUDA
 
 GPU video quality metrics for FFmpeg workflows: **PSNR**, **SSIM** and **VMAF**.
 
