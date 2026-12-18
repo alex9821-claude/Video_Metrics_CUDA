@@ -12,16 +12,29 @@
 #include <string>
 #include <vector>
 
+/* Unrecoverable errors: the command-line program exits; when built as a library
+ * (-DVMC_LIBRARY, see capi.cpp) they become C++ exceptions that the C API turns into
+ * error codes, so a failure never kills the host process (e.g. Python). */
+#ifdef VMC_LIBRARY
+#include <stdexcept>
+[[noreturn]] static inline void vmc_fatal(const std::string &msg) { throw std::runtime_error(msg); }
+#else
+[[noreturn]] static inline void vmc_fatal(const std::string &msg)
+{
+    fprintf(stderr, "%s\n", msg.c_str());
+    exit(2);
+}
+#endif
+
 #ifndef CPU_ONLY
 #include <cuda_runtime.h>
 #define CUDA_CHECK(x)                                                          \
     do {                                                                       \
         cudaError_t err_ = (x);                                                \
-        if (err_ != cudaSuccess) {                                             \
-            fprintf(stderr, "CUDA error %s:%d: %s (%s)\n", __FILE__, __LINE__, \
-                    cudaGetErrorString(err_), #x);                             \
-            exit(2);                                                           \
-        }                                                                      \
+        if (err_ != cudaSuccess)                                               \
+            vmc_fatal(std::string("CUDA error ") + __FILE__ + ":" +            \
+                      std::to_string(__LINE__) + ": " + cudaGetErrorString(err_) + \
+                      " (" + #x + ")");                                        \
     } while (0)
 #else
 typedef void *cudaStream_t;     /* CPU-only build: no CUDA at all */

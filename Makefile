@@ -3,7 +3,9 @@
 #   make                         cuda_metrics with PSNR + SSIM (+ VMAF if libvmaf is found)
 #   make libvmaf                 fetch + build Netflix libvmaf (with CUDA) into ./libvmaf-install, then `make`
 #   make ffmpeg-filters FFMPEG_SRC=/path/to/FFmpeg     install psnr_cuda / ssim_cuda into an FFmpeg 9.1 tree
-#   make test                    CPU-side self test (needs a CPU build, see below)
+#   make lib                     shared library for the Python wrapper (build/libvideometrics_cuda.so)
+#   make test                    GPU-vs-CPU self test of cuda_metrics
+#   make test-python             unit tests of the Python wrapper (builds the library first)
 #   make clean
 #
 # Variables:
@@ -53,10 +55,14 @@ ifeq ($(CPU_ONLY),1)
   CC_SRC = $(CXX) -x c++ -O2 -std=c++14 -Wall -Wextra -DCPU_ONLY $(DEFS) $(VMAF_CFLAGS) -Isrc -c $< -o $@
   CC_CPP = $(CXX) -O2 -std=c++14 -Wall -Wextra -DCPU_ONLY $(DEFS) $(VMAF_CFLAGS) -Isrc -c $< -o $@
   LINK   = $(CXX) $^ -o $@ $(LIBS) $(if $(VMAF_LIBD),-Wl$(comma)-rpath$(comma)$(VMAF_LIBD)) -lm
+  PIC    = -fPIC
+  LIBLINK = $(CXX) -shared $^ -o $@ $(LIBS) $(if $(VMAF_LIBD),-Wl$(comma)-rpath$(comma)$(VMAF_LIBD)) -lm
 else
   CC_SRC = $(NVCC) -O3 -std=c++14 $(ARCH) $(DEFS) $(VMAF_CFLAGS:%=-Xcompiler %) -Isrc -c $< -o $@
   CC_CPP = $(CC_SRC)
   LINK   = $(NVCC) $(ARCH) $^ -o $@ $(LIBS:%=-Xlinker %) $(if $(VMAF_LIBD),-Xlinker -rpath=$(VMAF_LIBD))
+  PIC    = -Xcompiler -fPIC
+  LIBLINK = $(NVCC) -shared $(ARCH) $^ -o $@ $(LIBS:%=-Xlinker %) $(if $(VMAF_LIBD),-Xlinker -rpath=$(VMAF_LIBD))
 endif
 
 OBJS := $(BUILD)/main.o $(BUILD)/psnr.o $(BUILD)/ssim.o $(BUILD)/vmaf.o
@@ -74,8 +80,27 @@ $(BUILD)/%.o: src/%.cu $(HDRS) | $(BUILD)
 $(BUILD)/%.o: src/%.cpp $(HDRS) | $(BUILD)
 	$(CC_CPP)
 
-$(BUILD):
+$(BUILD) $(BUILD)/pic:
 	mkdir -p $@
+
+# ---- shared library (C API in src/capi.cpp, used by python/) -----------------------------
+LIB      := $(BUILD)/libvideometrics_cuda.so
+LIB_OBJS := $(BUILD)/pic/psnr.o $(BUILD)/pic/ssim.o $(BUILD)/pic/vmaf.o $(BUILD)/pic/capi.o
+
+lib: $(LIB)
+	@echo "built $(LIB) - Python: export VIDEO_METRICS_CUDA_LIB=$(abspath $(LIB))"
+
+$(LIB): $(LIB_OBJS)
+	$(LIBLINK)
+
+$(BUILD)/pic/%.o: src/%.cu $(HDRS) | $(BUILD)/pic
+	$(CC_SRC) $(PIC) -DVMC_LIBRARY
+
+$(BUILD)/pic/%.o: src/%.cpp $(HDRS) | $(BUILD)/pic
+	$(CC_CPP) $(PIC) -DVMC_LIBRARY
+
+test-python: lib
+	cd python && VIDEO_METRICS_CUDA_LIB=$(abspath $(LIB)) python3 -m unittest discover -v tests
 
 # ---- libvmaf (Netflix) ---------------------------------------------------------------------
 libvmaf:
@@ -101,4 +126,4 @@ test: scripts/selftest.sh $(OUT)
 clean:
 	rm -rf $(BUILD) $(OUT)
 
-.PHONY: all libvmaf ffmpeg-filters test clean
+.PHONY: all lib libvmaf ffmpeg-filters test test-python clean

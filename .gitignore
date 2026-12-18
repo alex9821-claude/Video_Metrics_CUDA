@@ -4,3 +4,5 @@ cuda_metrics
 libvmaf-install/
 vmaf-src/
 .*/
+__pycache__/
+*.egg-info/

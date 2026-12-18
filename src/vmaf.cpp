@@ -159,6 +159,9 @@ public:
                 return false;
             }
 
+#ifdef VMC_LIBRARY      /* quiet in-process use; VMC_VERBOSE=1 shows which backend libvmaf picked */
+        if (getenv("VMC_VERBOSE"))
+#endif
         fprintf(stderr, "vmaf: libvmaf %s, %s backend\n", vmaf_version(), cuda ? "CUDA" : "CPU");
         return true;
     }
@@ -166,12 +169,12 @@ public:
     void submit(const FrameCtx &fc) override
     {
         VmafPicture pr, pd;
-        if (fetch(pr)) { fprintf(stderr, "vmaf: picture allocation failed\n"); exit(2); }
-        if (fetch(pd)) { fprintf(stderr, "vmaf: picture allocation failed\n"); exit(2); }
+        if (fetch(pr)) vmc_fatal("vmaf: picture allocation failed");
+        if (fetch(pd)) { vmaf_picture_unref(&pr); vmc_fatal("vmaf: picture allocation failed"); }
         copy_in(pr, fc.h_ref);
         copy_in(pd, fc.h_dist);
         const int e = vmaf_read_pictures(vmaf, &pr, &pd, (unsigned)fc.index);   /* takes ownership */
-        if (e) { fprintf(stderr, "vmaf_read_pictures failed at frame %ld (%d)\n", fc.index + 1, e); exit(2); }
+        if (e) vmc_fatal("vmaf_read_pictures failed at frame " + std::to_string(fc.index + 1) + " (" + std::to_string(e) + ")");
     }
 
     void collect(const FrameCtx &, Values &) override {}

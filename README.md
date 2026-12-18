@@ -2,11 +2,12 @@
 
 GPU video quality metrics for FFmpeg workflows: **PSNR**, **SSIM** and **VMAF**.
 
-Two ways to use them:
+Three ways to use them:
 
 | | What it is | Use it when |
 |---|---|---|
 | **`cuda_metrics`** (`src/`) | One program, one build. Reads raw frames; **stock ffmpeg** (any version) does the decoding. Each metric is its own source file. | You don't want to patch or rebuild FFmpeg. |
+| **Python wrapper** (`python/`) | `video_metrics_cuda`: the same kernels from Python, on numpy arrays or GPU arrays (CuPy / PyTorch), through a C shared library. | You want to test or use the metrics inside another program or training/evaluation code. |
 | **FFmpeg filters** (`ffmpeg/`) | `psnr_cuda` and `ssim_cuda`, filters that work directly on CUDA hardware frames in FFmpeg 9.1. | Frames are already on the GPU (NVDEC) inside an FFmpeg pipeline. |
 
 PSNR and SSIM follow FFmpeg's software `psnr` / `ssim` filters, so numbers are comparable.
@@ -23,6 +24,9 @@ src/ssim.cu              SSIM metric   (CUDA kernels + CPU reference)
 src/vmaf.cpp             VMAF metric   (on libvmaf's CUDA backend)
 src/reduce.cuh           block-reduction helpers shared by the CUDA metrics
 src/main.cu              CLI and frame pipeline (no metric code)
+src/capi.cpp             C API of the same metrics, built as libvideometrics_cuda.so for the Python wrapper
+python/video_metrics_cuda/  the Python package (ctypes; needs numpy)
+python/tests/            unit tests (numpy reference implementations, GPU-vs-CPU, libvmaf comparison)
 scripts/run_metrics.sh   ffmpeg -> named pipes -> cuda_metrics, for any two video files
 scripts/build_libvmaf.sh fetches and builds Netflix libvmaf (called by `make libvmaf`)
 scripts/selftest.sh      GPU-vs-CPU cross-check on synthetic clips (`make test`)
@@ -43,6 +47,8 @@ make libvmaf               # optional: fetch + build Netflix libvmaf with CUDA i
 make                       # ... then rebuild so cuda_metrics includes the vmaf metric
 
 make test                  # GPU-vs-CPU self test
+make lib                   # shared library for the Python wrapper: build/libvideometrics_cuda.so
+make test-python           # unit tests of the Python wrapper
 make ffmpeg-filters FFMPEG_SRC=/path/to/FFmpeg     # install psnr_cuda / ssim_cuda into an FFmpeg n9.1 tree
 make CPU_ONLY=1            # no CUDA at all: CPU implementations only (use --cpu)
 ```
@@ -78,6 +84,60 @@ Per-frame values go to stdout (`n:1 mse_avg:... psnr_y:... ssim_all:... vmaf:...
 With VMAF selected, rows are printed at the end, because VMAF's temporal features are only final after a flush.
 `scripts/run_metrics.sh` needs `ffmpeg` (5.1+) and `ffprobe` (or the `FFMPEG` / `FFPROBE` environment variables).
 
+## Python wrapper
+
+```sh
+make lib                                            # (make CPU_ONLY=1 lib for a CPU-only library)
+export VIDEO_METRICS_CUDA_LIB=$PWD/build/libvideometrics_cuda.so
+pip install -e python                               # or: export PYTHONPATH=$PWD/python
+```
+
+```python
+import numpy as np
+import video_metrics_cuda as vmc
+
+# frames are (Y, U, V) planes: uint8, or uint16 for > 8 bit; shapes/format inferred (yuv420p here)
+res = vmc.compute(ref_frames, dist_frames, metrics=("psnr", "ssim", "vmaf"))
+res["psnr_y"]            # numpy array with one value per frame
+res[3]                   # dict with every value of frame 3
+res.pooled()             # whole-clip numbers, defined like FFmpeg's summaries (PSNR from mean MSE, ...)
+print(res.summary)       # the same text `cuda_metrics` prints
+
+# one pair of frames
+vmc.compute_frame(ref, dist, metrics=("psnr", "ssim"))
+
+# RGB images: converted to yuv444p (BT.709, limited range by default; see rgb_to_yuv444)
+vmc.compute_frame(rgb_a, rgb_b, color="rgb")
+
+# 10-bit, 4:2:2, gray ...
+vmc.compute(refs, dists, pix_fmt="yuv422p10le")                       # uint16 planes
+vmc.compute(gray_refs, gray_dists, pix_fmt="gray")                    # 2-D arrays
+
+# streaming, e.g. inside an evaluation loop
+with vmc.Session(1920, 1080, "yuv420p", metrics=("psnr", "ssim", "vmaf")) as s:
+    for ref, dist in pairs:
+        vals = s.add_frame(ref, dist)     # PSNR / SSIM of this frame, immediately
+    res = s.finish()                      # VMAF scores and the summary arrive here
+
+# frames already on the GPU (CuPy, PyTorch CUDA tensors, Numba): no host round trip for PSNR / SSIM
+s.add_frame_device(ref_gpu, dist_gpu)     # one contiguous buffer per frame, planes concatenated (Y, U, V)
+
+# VMAF options, like `cuda_metrics -O vmaf.model=...`
+vmc.compute(refs, dists, metrics=("vmaf",), options={"vmaf.model": ["vmaf_v0.6.1", "vmaf_v0.6.1neg"],
+                                                      "vmaf.feature": "psnr"})
+
+# two video files (any codec): runs ffmpeg + cuda_metrics, see scripts/run_metrics.sh
+vmc.compute_files("ref.mkv", "enc.mp4", metrics=("psnr", "ssim", "vmaf"))
+
+vmc.capabilities()       # {'cuda': True, 'vmaf': True, 'vmaf_cuda': True, 'version': '1.0'}
+```
+
+`cpu=True` runs the CPU implementations (also the only mode of a `CPU_ONLY` library). `device=N` picks the GPU.
+VMAF's per-frame scores (and the summary) are only available after `finish()`; `compute()` does that for you.
+Errors become Python exceptions; a CUDA failure does not kill the interpreter. Set `VMC_VERBOSE=1` to see which backend
+libvmaf selected. Other languages can use the C API in `src/capi.cpp` directly (`vmc_create`, `vmc_add_frame`,
+`vmc_add_frame_device`, `vmc_finish`, `vmc_result_json`).
+
 ## FFmpeg filters
 
 Targets FFmpeg **9.1**. Both filters take two CUDA hardware-frame inputs (`main`, `reference`) and pass `main`
@@ -110,17 +170,21 @@ No GPU was available while writing this, so **nothing has run on real hardware y
   VMAF identical to the last digit (including every libvmaf feature in the JSON), PSNR/MSE identical to FFmpeg's
   printed precision. CSV output, stdin input, truncated input, multiple VMAF models and the error paths were
   exercised. This validates the pipeline, the metric definitions and the CPU reference implementations.
+* The Python wrapper has 21 unit tests (`make test-python`): PSNR and SSIM compared with independent numpy
+  implementations of the metric definitions (8/10/12-bit, 4:2:0 / 4:2:2 / 4:4:4 / gray, an odd frame size), RGB
+  conversion, streaming vs batch, error handling, and VMAF compared with libvmaf's own `vmaf` tool (identical to
+  1e-9). They ran against the CPU-only library; the GPU-vs-CPU and GPU-array tests are skipped without a GPU.
 * All CUDA sources compile to PTX for sm_50 / 75 / 86 / 90 (clang's CUDA mode) and the PTX assembles with `ptxas`;
-  the CUDA-mode build commands of the Makefile were dry-run. `vmaf.cpp` was syntax-checked in its
+  the CUDA-mode build commands of the Makefile were dry-run (including `make lib`). `vmaf.cpp` and `capi.cpp` were syntax-checked in its
   `HAVE_CUDA` configuration (libvmaf's CUDA backend itself needs `nvcc` and a GPU).
 * The FFmpeg filters compile against the n9.1 headers, their kernels also with FFmpeg's `--enable-cuda-llvm` flags,
   and their math was run on the CPU through an emulation of the CUDA execution model with the filters' launch
   geometry (identical SSIM, PSNR within printed precision). `make ffmpeg-filters` was run on a clean n9.1 tree.
 
-First thing to run on a GPU machine: `make test` (or `./cuda_metrics --verify 3 ...` on your own clips), which
-should end with `OK`; then run once with `-m vmaf` and look for `libvmaf ..., CUDA backend` on stderr.
+First thing to run on a GPU machine: `make test` and `make test-python` (or `./cuda_metrics --verify 3 ...` on your own
+clips), which should end with `OK`; then run once with `-m vmaf` and look for `libvmaf ..., CUDA backend` on stderr.
 
 ## License
 
-* `src/` except `vmaf.cpp`, and `ffmpeg/`: LGPL 2.1 or later, like FFmpeg.
+* `src/` except `vmaf.cpp`, `python/`, and `ffmpeg/`: LGPL 2.1 or later, like FFmpeg.
 * `src/vmaf.cpp`: BSD+Patent, matching libvmaf, which it links. libvmaf is fetched from Netflix, not copied here.
