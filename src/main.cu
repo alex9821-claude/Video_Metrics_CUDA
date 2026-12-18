@@ -10,11 +10,15 @@
  */
 #include "common.h"
 
-#include <time.h>
-
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <map>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #define NSLOTS 3                        /* frames in flight: file I/O overlaps GPU work */
 
@@ -35,7 +39,7 @@ struct Options {
     long max_frames = -1;
     int device = 0;
     int verify = 0;
-    bool cpu = false, quiet = false;
+    bool cpu = false, quiet = false, sbs = false;
     const char *ref = nullptr, *dist = nullptr;
 };
 
@@ -43,6 +47,7 @@ static void usage(const char *argv0)
 {
     fprintf(stderr,
         "Usage: %s -s WxH [-p PIXFMT] [options] REF.yuv DIST.yuv\n"
+        "       %s -s WxH [-p PIXFMT] [options] --sbs BOTH.yuv\n"
         "\n"
         "  -s WxH        frame size (required)\n"
         "  -p PIXFMT     gray, yuv420p, yuv422p, yuv440p, yuv444p, optionally with 9/10/12/14/16\n"
@@ -56,10 +61,12 @@ static void usage(const char *argv0)
         "  --cpu         use the CPU implementations instead of the GPU\n"
         "  --verify N    compare the first N frames with the CPU implementation\n"
         "  -q            no per-frame output\n"
+        "  --sbs         one input of side-by-side frames (2*W x H): reference left, distorted right,\n"
+        "                as written by ffmpeg's hstack filter (what scripts/run_metrics.py uses)\n"
         "\n"
         "REF and DIST are raw frames, e.g. from `ffmpeg -i in.mp4 -pix_fmt yuv420p -f rawvideo out.yuv`\n"
-        "('-' reads stdin for one of them). scripts/run_metrics.sh does the ffmpeg part for you.\n",
-        argv0);
+        "('-' reads stdin for one of them). scripts/run_metrics.sh / run_metrics.py do the ffmpeg part for you.\n",
+        argv0, argv0);
 }
 
 static bool parse_args(int argc, char **argv, Options &o)
@@ -101,6 +108,7 @@ static bool parse_args(int argc, char **argv, Options &o)
         else if (a == "--cpu")       o.cpu = true;
         else if (a == "--verify")    o.verify = atoi(need("--verify"));
         else if (a == "-q")          o.quiet = true;
+        else if (a == "--sbs")       o.sbs = true;
         else if (a == "-h" || a == "--help") return false;
         else if (a.size() > 1 && a[0] == '-') {
             fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -109,12 +117,20 @@ static bool parse_args(int argc, char **argv, Options &o)
             files.push_back(argv[i]);
     }
 
-    if (files.size() != 2 || o.width <= 0 || o.height <= 0)
+    if (o.metrics.empty())
+        o.metrics = {"psnr", "ssim"};
+    if (o.width <= 0 || o.height <= 0)
+        return false;
+    if (o.sbs) {
+        if (files.size() != 1)
+            return false;
+        o.ref = files[0];
+        return true;
+    }
+    if (files.size() != 2)
         return false;
     o.ref = files[0];
     o.dist = files[1];
-    if (o.metrics.empty())
-        o.metrics = {"psnr", "ssim"};
     return !(std::string(o.ref) == "-" && std::string(o.dist) == "-");
 }
 
@@ -139,6 +155,10 @@ int main(int argc, char **argv)
 {
     Options o;
     PixFmt fmt;
+
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);        /* raw frames must not go through CRLF translation */
+#endif
 
     if (!parse_args(argc, argv, o)) {
         usage(argv[0]);
@@ -204,9 +224,41 @@ int main(int argc, char **argv)
         }
     }
 
-    FILE *fref = open_input(o.ref), *fdist = open_input(o.dist);
-    if (!fref || !fdist)
+    FILE *fref = open_input(o.ref), *fdist = o.sbs ? nullptr : open_input(o.dist);
+    if (!fref || (!o.sbs && !fdist))
         return 1;
+
+    /* --sbs: frames arrive as one 2W x H picture; split it into the two frames */
+    PixFmt sbs_fmt = fmt;
+    std::vector<uint8_t> sbs_buf;
+    if (o.sbs) {
+        if (fmt.nplanes == 3 && ((fmt.log2cw && (fmt.width & 1)) || (fmt.log2ch && (fmt.height & 1)))) {
+            fprintf(stderr, "--sbs needs even dimensions for %s\n", fmt.name.c_str());
+            return 1;
+        }
+        set_geometry(sbs_fmt, fmt.width * 2, fmt.height);
+        sbs_buf.resize(sbs_fmt.frame_bytes);
+    }
+    /* 1 = a frame pair was read into the slot, 0 = clean end of input, -1 = truncated */
+    auto read_pair = [&](Slot &s) -> int {
+        if (!o.sbs) {
+            const int a = read_frame(fref, s.h_ref, fmt.frame_bytes);
+            const int b = a > 0 ? read_frame(fdist, s.h_dist, fmt.frame_bytes) : 0;
+            return (a < 0 || b < 0) ? -1 : (a == 0 || b == 0) ? 0 : 1;
+        }
+        const int a = read_frame(fref, sbs_buf.data(), sbs_fmt.frame_bytes);
+        if (a <= 0)
+            return a;
+        for (int p = 0; p < fmt.nplanes; p++) {
+            const size_t half = (size_t)fmt.w[p] * fmt.bytes;           /* bytes of one plane row of one video */
+            for (int y = 0; y < fmt.h[p]; y++) {
+                const uint8_t *row = sbs_buf.data() + sbs_fmt.plane_off[p] + (size_t)y * sbs_fmt.w[p] * fmt.bytes;
+                memcpy(s.h_ref  + fmt.plane_off[p] + (size_t)y * half, row,        half);
+                memcpy(s.h_dist + fmt.plane_off[p] + (size_t)y * half, row + half, half);
+            }
+        }
+        return 1;
+    };
     FILE *csv = nullptr;
     if (!o.csv.empty() && !(csv = fopen(o.csv.c_str(), "w"))) {
         perror(o.csv.c_str());
@@ -288,8 +340,7 @@ int main(int argc, char **argv)
     };
 
     /* ---- main loop ---- */
-    struct timespec w0, w1;
-    clock_gettime(CLOCK_MONOTONIC, &w0);
+    const auto w0 = std::chrono::steady_clock::now();
 
     long n = 0;
     int rc = 0;
@@ -298,14 +349,13 @@ int main(int argc, char **argv)
         if (s.busy)
             emit(s);
 
-        const int a = read_frame(fref, s.h_ref, fmt.frame_bytes);
-        const int b = a > 0 ? read_frame(fdist, s.h_dist, fmt.frame_bytes) : 0;
-        if (a < 0 || b < 0) {
+        const int got = read_pair(s);
+        if (got < 0) {
             fprintf(stderr, "warning: truncated frame %ld, stopping\n", n + 1);
             rc = 3;
             break;
         }
-        if (a == 0 || b == 0)
+        if (got == 0)
             break;
 
 #ifndef CPU_ONLY
@@ -341,11 +391,10 @@ int main(int argc, char **argv)
         for (long i = 0; i < (long)table.size(); i++)
             write_row(i, table[i]);
 
-    clock_gettime(CLOCK_MONOTONIC, &w1);
-    const double secs = (w1.tv_sec - w0.tv_sec) + (w1.tv_nsec - w0.tv_nsec) * 1e-9;
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
 
     for (Metric *m : metrics)
-        m->summary(stderr, n);
+        fputs(m->summary(n).c_str(), stderr);
     fprintf(stderr, "%ld frames in %.2f s (%.1f fps)\n", n, secs, n / secs);
 
     if (verified > 0) {

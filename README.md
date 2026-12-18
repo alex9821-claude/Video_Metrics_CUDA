@@ -10,6 +10,9 @@ Three ways to use them:
 | **Python wrapper** (`python/`) | `video_metrics_cuda`: the same kernels from Python, on numpy arrays or GPU arrays (CuPy / PyTorch), through a C shared library. | You want to test or use the metrics inside another program or training/evaluation code. |
 | **FFmpeg filters** (`ffmpeg/`) | `psnr_cuda` and `ssim_cuda`, filters that work directly on CUDA hardware frames in FFmpeg 9.1. | Frames are already on the GPU (NVDEC) inside an FFmpeg pipeline. |
 
+**Platforms:** Linux (Makefile or CMake) and **Windows** (CMake with Visual Studio + the CUDA toolkit; this is the `windows` branch).
+See [Windows](#windows).
+
 PSNR and SSIM follow FFmpeg's software `psnr` / `ssim` filters, so numbers are comparable.
 VMAF uses [Netflix/vmaf](https://github.com/Netflix/vmaf): its CUDA backend (VIF, ADM and motion kernels) is the
 base of the CUDA code, this repo only feeds it.
@@ -17,7 +20,9 @@ base of the CUDA code, this repo only feeds it.
 ## Layout
 
 ```
-Makefile                 the one build file: cuda_metrics, libvmaf, FFmpeg filter install, self test
+Makefile                 the build file on Linux: cuda_metrics, libvmaf, FFmpeg filter install, self test
+CMakeLists.txt           the build file on Windows (also works on Linux): cuda_metrics, the shared library, ctest
+cmake/mingw-w64-x86_64.cmake   toolchain file to cross-compile the Windows build from Linux (CPU-only)
 src/common.h             pixel formats + the Metric interface every metric implements
 src/psnr.cu              PSNR metric   (CUDA kernel + CPU reference)
 src/ssim.cu              SSIM metric   (CUDA kernels + CPU reference)
@@ -27,9 +32,11 @@ src/main.cu              CLI and frame pipeline (no metric code)
 src/capi.cpp             C API of the same metrics, built as libvideometrics_cuda.so for the Python wrapper
 python/video_metrics_cuda/  the Python package (ctypes; needs numpy)
 python/tests/            unit tests (numpy reference implementations, GPU-vs-CPU, libvmaf comparison)
-scripts/run_metrics.sh   ffmpeg -> named pipes -> cuda_metrics, for any two video files
-scripts/build_libvmaf.sh fetches and builds Netflix libvmaf (called by `make libvmaf`)
-scripts/selftest.sh      GPU-vs-CPU cross-check on synthetic clips (`make test`)
+scripts/run_metrics.sh   ffmpeg -> named pipes -> cuda_metrics, for any two video files (Linux/macOS)
+scripts/run_metrics.py   the same on every OS, without named pipes: ffmpeg writes both videos side by side to a pipe
+scripts/build_libvmaf.sh / .py   fetch and build Netflix libvmaf (`make libvmaf` runs the .sh)
+scripts/selftest.sh / .py        GPU-vs-CPU cross-check on synthetic clips (`make test` / ctest)
+scripts/install_ffmpeg_filters.py   applies the patch and copies the filter sources into an FFmpeg tree, any OS
 ffmpeg/libavfilter/      vf_psnr_cuda.{c,cu}, vf_ssim_cuda.{c,cu}
 ffmpeg/patches/          registration of the filters in FFmpeg's Makefile, allfilters.c and configure
 ```
@@ -37,7 +44,7 @@ ffmpeg/patches/          registration of the filters in FFmpeg's Makefile, allfi
 Adding a metric means adding one file that implements `Metric` (see `src/common.h`), a factory
 declaration, and one line in `main.cu` and the Makefile.
 
-## Build (one Makefile for everything)
+## Build on Linux (one Makefile for everything)
 
 ```sh
 make                       # cuda_metrics with PSNR + SSIM, and VMAF if libvmaf is found (nvcc, CUDA 11.5+)
@@ -57,6 +64,51 @@ make CPU_ONLY=1            # no CUDA at all: CPU implementations only (use --cpu
 [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (`sudo make install` there).
 `CUDA=false make libvmaf` builds a CPU-only libvmaf. Set `VMAF=0` to leave the vmaf metric out.
 
+## Windows
+
+Everything builds with CMake. You need: Visual Studio 2019/2022 with the C++ workload, the
+[CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (nvcc), CMake 3.18+, Python 3.8+ and git; Ninja is optional
+(`pip install ninja meson`). Run the commands from the **x64 Native Tools Command Prompt for VS** so that nvcc finds `cl.exe`.
+
+```bat
+:: 1. optional, for VMAF: libvmaf with its CUDA backend (clone nv-codec-headers anywhere, only its headers are used)
+git clone https://github.com/FFmpeg/nv-codec-headers C:\src\nv-codec-headers
+python scripts\build_libvmaf.py --nv-codec-headers C:\src\nv-codec-headers\include
+::   (python scripts\build_libvmaf.py --cpu   builds a CPU-only libvmaf instead; no nvcc needed)
+
+:: 2. cuda_metrics.exe and videometrics_cuda.dll
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DVMAF_ROOT=%CD%\libvmaf-install
+cmake --build build
+
+:: 3. test, then use
+ctest --test-dir build --output-on-failure
+python scripts\run_metrics.py -m psnr,ssim,vmaf reference.mp4 encoded.mp4
+```
+
+Set `-DCMAKE_CUDA_ARCHITECTURES` to your GPU's compute capability (86 = RTX 30xx, 89 = RTX 40xx, 75 = RTX 20xx); the
+default `native` needs the GPU to be present at build time. Leave out `-DVMAF_ROOT` to build without VMAF, add
+`-DVMC_CPU_ONLY=ON` to build without CUDA at all (then run with `--cpu`). With the Visual Studio generator
+(`-G "Visual Studio 17 2022" -A x64`) the binaries land in `build\Release`; the scripts and the Python wrapper look in
+`build`, `build\Release` and `build\Debug`. libvmaf's DLL is copied next to `cuda_metrics.exe` by the build.
+
+**Python wrapper:** `pip install -e python`, then either set `VIDEO_METRICS_CUDA_LIB=...\build\videometrics_cuda.dll`
+or leave it unset (the build directories are searched). The wrapper registers the library's folder,
+`libvmaf-install\bin`, `%VMAF_ROOT%\bin` and every folder in `%VIDEO_METRICS_CUDA_DLL_DIRS%` as DLL search paths.
+
+**FFmpeg filters on Windows:** FFmpeg itself is built with MSYS2 (`--toolchain=msvc`, from the same Native Tools prompt):
+
+```sh
+python scripts/install_ffmpeg_filters.py /c/src/FFmpeg          # applies the patch, copies the four sources
+cd /c/src/FFmpeg && ./configure --toolchain=msvc --enable-nonfree --enable-ffnvcodec --enable-cuda-nvcc --enable-libvmaf ... && make -j
+```
+
+(needs nv-codec-headers on the include path; `--enable-cuda-llvm` also works and needs no `--enable-nonfree`.)
+
+What differs from Linux: CMake instead of the Makefile, Python scripts instead of bash (`run_metrics.py` has no
+named pipes: ffmpeg pairs the two videos with `hstack` and `cuda_metrics --sbs` reads the result from stdin), the
+shared library is a `.dll`, and the sources use no POSIX-only calls (`summary()` returns a string instead of using
+`open_memstream`, timing uses `std::chrono`, stdin is switched to binary mode).
+
 ## Use `cuda_metrics`
 
 ```sh
@@ -64,6 +116,7 @@ make CPU_ONLY=1            # no CUDA at all: CPU implementations only (use --cpu
 scripts/run_metrics.sh reference.mkv encoded.mp4
 scripts/run_metrics.sh -m psnr,ssim,vmaf -o out.csv reference.mov encoded.mp4
 scripts/run_metrics.sh -p yuv420p10le -m vmaf -O vmaf.model=vmaf_v0.6.1neg ref.mov enc.mp4
+python scripts/run_metrics.py -m psnr,ssim,vmaf ref.mov enc.mp4     # same, on Windows too (no named pipes)
 
 # or raw frames directly
 ./cuda_metrics -s 1920x1080 -p yuv420p -m psnr,ssim ref.yuv dist.yuv
@@ -79,10 +132,12 @@ scripts/run_metrics.sh -p yuv420p10le -m vmaf -O vmaf.model=vmaf_v0.6.1neg ref.m
 | `-n N`, `-d DEVICE`, `-q` | stop after N frames, CUDA device, no per-frame output |
 | `--cpu` | run the CPU implementations instead of the GPU |
 | `--verify N` | compare the first N frames against the CPU implementation, print `OK` / `MISMATCH` |
+| `--sbs` | one input holding side-by-side frames (reference left, distorted right, width 2W), as written by ffmpeg's `hstack`; what `run_metrics.py` uses |
 
 Per-frame values go to stdout (`n:1 mse_avg:... psnr_y:... ssim_all:... vmaf:...`), the summary to stderr.
 With VMAF selected, rows are printed at the end, because VMAF's temporal features are only final after a flush.
-`scripts/run_metrics.sh` needs `ffmpeg` (5.1+) and `ffprobe` (or the `FFMPEG` / `FFPROBE` environment variables).
+`scripts/run_metrics.sh` / `run_metrics.py` need `ffmpeg` (5.1+) and `ffprobe` (or the `FFMPEG` / `FFPROBE` environment variables).
+`run_metrics.py` pairs frames by index and also takes `--ref-args` / `--dist-args` (extra ffmpeg input options, e.g. for raw files).
 
 ## Python wrapper
 
@@ -126,7 +181,7 @@ s.add_frame_device(ref_gpu, dist_gpu)     # one contiguous buffer per frame, pla
 vmc.compute(refs, dists, metrics=("vmaf",), options={"vmaf.model": ["vmaf_v0.6.1", "vmaf_v0.6.1neg"],
                                                       "vmaf.feature": "psnr"})
 
-# two video files (any codec): runs ffmpeg + cuda_metrics, see scripts/run_metrics.sh
+# two video files (any codec): runs ffmpeg + cuda_metrics, see scripts/run_metrics.py
 vmc.compute_files("ref.mkv", "enc.mp4", metrics=("psnr", "ssim", "vmaf"))
 
 vmc.capabilities()       # {'cuda': True, 'vmaf': True, 'vmaf_cuda': True, 'version': '1.0'}
@@ -174,6 +229,14 @@ No GPU was available while writing this, so **nothing has run on real hardware y
   implementations of the metric definitions (8/10/12-bit, 4:2:0 / 4:2:2 / 4:4:4 / gray, an odd frame size), RGB
   conversion, streaming vs batch, error handling, and VMAF compared with libvmaf's own `vmaf` tool (identical to
   1e-9). They ran against the CPU-only library; the GPU-vs-CPU and GPU-array tests are skipped without a GPU.
+* **Windows (this branch):** the sources, the DLL and the tools were cross-compiled with mingw-w64 from Linux
+  (`cmake/mingw-w64-x86_64.cmake`, CPU-only): `cuda_metrics.exe` and `videometrics_cuda.dll` build without warnings, the
+  DLL exports all `vmc_*` functions under their plain names and both import only `KERNEL32.dll` / `msvcrt.dll`.
+  `CMakeLists.txt` was exercised natively on Linux (CPU-only, with libvmaf, `ctest`: self test and the Python tests
+  pass) and the cross-platform scripts (`run_metrics.py` with real H.264 files, scaling and size detection,
+  `selftest.py`, `install_ffmpeg_filters.py`) were run on Linux. **Not tested:** executing the Windows binaries (Wine
+  does not work in the build environment), MSVC, nvcc and libvmaf on Windows, and the build instructions above
+  on a real machine. Please run `ctest` first and report what breaks.
 * All CUDA sources compile to PTX for sm_50 / 75 / 86 / 90 (clang's CUDA mode) and the PTX assembles with `ptxas`;
   the CUDA-mode build commands of the Makefile were dry-run (including `make lib`). `vmaf.cpp` and `capi.cpp` were syntax-checked in its
   `HAVE_CUDA` configuration (libvmaf's CUDA backend itself needs `nvcc` and a GPU).

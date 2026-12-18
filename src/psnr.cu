@@ -122,14 +122,15 @@ public:
         return max_abs_diff(gpu, ref);
     }
 
-    void summary(FILE *o, long n) override
+    std::string summary(long n) override
     {
         static const char names[] = "YUV";
         const double nf = (double)n;
-        fprintf(o, "PSNR");
+        std::string s = "PSNR";
         for (int p = 0; p < f.nplanes; p++)
-            fprintf(o, " %c:%f", names[p], psnr_from_mse(mse_sum[p] / nf, peak));
-        fprintf(o, " average:%f\n", psnr_from_mse(mse_avg_sum / nf, peak));
+            s += strf(" %c:%f", names[p], psnr_from_mse(mse_sum[p] / nf, peak));
+        s += strf(" average:%f\n", psnr_from_mse(mse_avg_sum / nf, peak));
+        return s;
     }
 
 private:

@@ -268,15 +268,16 @@ class TestGpuMatchesCpu(unittest.TestCase):
                 self.assertAlmostEqual(g[k], c[k], places=6)
 
 
-@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe") and
-                     os.path.exists(os.path.join(os.path.dirname(__file__), "..", "..", "cuda_metrics")),
-                     "needs ffmpeg, ffprobe and a built cuda_metrics")
+@unittest.skipUnless(shutil.which(os.environ.get("FFMPEG", "ffmpeg")) and shutil.which(os.environ.get("FFPROBE", "ffprobe"))
+                     and vmc.find_cuda_metrics(), "needs ffmpeg, ffprobe and a built cuda_metrics")
+
 class TestFiles(unittest.TestCase):
     def test_compute_files(self):
         with tempfile.TemporaryDirectory() as d:
-            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=176x144:rate=5:duration=1",
+            ff = os.environ.get("FFMPEG", "ffmpeg")
+            subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc=size=176x144:rate=5:duration=1",
                             f"{d}/a.mp4"], check=True)
-            subprocess.run(["ffmpeg", "-v", "error", "-i", f"{d}/a.mp4", "-b:v", "100k", f"{d}/b.mp4"], check=True)
+            subprocess.run([ff, "-v", "error", "-i", f"{d}/a.mp4", "-b:v", "100k", f"{d}/b.mp4"], check=True)
             res = vmc.compute_files(f"{d}/a.mp4", f"{d}/b.mp4", cpu=not gpu_available())
         self.assertEqual(len(res), 5)
         self.assertIn("psnr_y", res.frames[0])

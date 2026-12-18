@@ -208,14 +208,15 @@ public:
         return max_abs_diff(gpu, ref);
     }
 
-    void summary(FILE *o, long n) override
+    std::string summary(long n) override
     {
         static const char names[] = "YUV";
         const double nf = (double)n;
-        fprintf(o, "SSIM");
+        std::string s = "SSIM";
         for (int p = 0; p < f.nplanes; p++)
-            fprintf(o, " %c:%f (%f)", names[p], ssim_sum[p] / nf, ssim_db(ssim_sum[p], nf));
-        fprintf(o, " All:%f (%f)\n", ssim_all_sum / nf, ssim_db(ssim_all_sum, nf));
+            s += strf(" %c:%f (%f)", names[p], ssim_sum[p] / nf, ssim_db(ssim_sum[p], nf));
+        s += strf(" All:%f (%f)\n", ssim_all_sum / nf, ssim_db(ssim_all_sum, nf));
+        return s;
     }
 
 private:

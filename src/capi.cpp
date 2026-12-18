@@ -23,7 +23,11 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#define VMC_EXPORT extern "C" __declspec(dllexport)
+#else
 #define VMC_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
 
 struct vmc_session {
     PixFmt fmt;
@@ -316,16 +320,9 @@ VMC_EXPORT int vmc_finish(vmc_session *s)
                 return fail(std::string(m->name()) + ": finishing failed");
 
         /* the same summary text cuda_metrics prints */
-        char *buf = nullptr;
-        size_t len = 0;
-        FILE *f = open_memstream(&buf, &len);
-        if (f) {
-            for (Metric *m : s->metrics)
-                m->summary(f, s->n);
-            fclose(f);
-            s->summary.assign(buf, len);
-            free(buf);
-        }
+        s->summary.clear();
+        for (Metric *m : s->metrics)
+            s->summary += m->summary(s->n);
         s->result_json = "{\"frames\":[";
         for (size_t i = 0; i < s->table.size(); i++) {
             if (i) s->result_json += ",";

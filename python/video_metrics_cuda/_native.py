@@ -6,6 +6,7 @@ from pathlib import Path
 
 _LIB_NAMES = ("libvideometrics_cuda.so", "libvideometrics_cuda.dylib", "videometrics_cuda.dll")
 _lib = None
+_dll_dir_handles = []       # os.add_dll_directory() handles (Windows); the directories stay valid while these live
 
 
 def _candidates():
@@ -14,9 +15,24 @@ def _candidates():
         yield Path(env)
     here = Path(__file__).resolve().parent
     root = here.parents[1]                      # repository root when used from a checkout
-    for d in (here, root / "build", root / "build-cpu"):
+    for d in (here, root / "build", root / "build" / "Release", root / "build" / "Debug", root / "build-cpu"):
         for name in _LIB_NAMES:
             yield d / name
+
+
+def _add_windows_dll_dirs(lib_path):
+    """Python 3.8+ on Windows only searches directories registered with os.add_dll_directory() for the DLLs a
+    library depends on (libvmaf's DLL, ...). Registers the library's own directory, the repository's
+    libvmaf-install/bin, $VMAF_ROOT/bin and every directory in $VIDEO_METRICS_CUDA_DLL_DIRS."""
+    if not hasattr(os, "add_dll_directory"):
+        return
+    dirs = [lib_path.parent, lib_path.parents[1] / "libvmaf-install" / "bin", lib_path.parents[2] / "libvmaf-install" / "bin"]
+    if os.environ.get("VMAF_ROOT"):
+        dirs.append(Path(os.environ["VMAF_ROOT"]) / "bin")
+    dirs += [Path(p) for p in os.environ.get("VIDEO_METRICS_CUDA_DLL_DIRS", "").split(os.pathsep) if p]
+    for d in dirs:
+        if d.is_dir():
+            _dll_dir_handles.append(os.add_dll_directory(str(d)))
 
 
 def load(path=None):
@@ -29,12 +45,13 @@ def load(path=None):
     for cand in ([Path(path)] if path else _candidates()):
         tried.append(str(cand))
         if cand.is_file():
+            _add_windows_dll_dirs(cand.resolve())
             lib = ctypes.CDLL(str(cand))
             _declare(lib)
             _lib = lib
             return lib
-    raise OSError("libvideometrics_cuda not found; build it with `make lib` (or `make CPU_ONLY=1 lib`) and set "
-                  "VIDEO_METRICS_CUDA_LIB. Looked in:\n  " + "\n  ".join(tried))
+    raise OSError("libvideometrics_cuda not found; build it (`make lib` or `cmake --build build`, see the README) and "
+                  "set VIDEO_METRICS_CUDA_LIB. Looked in:\n  " + "\n  ".join(tried))
 
 
 def _declare(lib):

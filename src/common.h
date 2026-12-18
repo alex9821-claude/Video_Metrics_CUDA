@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -155,7 +156,8 @@ public:
     /* after the last frame: flush; deferred metrics append their values to table[i] */
     virtual bool finish(long nframes, std::vector<Values> *table) { (void)nframes; (void)table; return true; }
 
-    virtual void summary(FILE *f, long nframes) = 0;
+    /* text printed to stderr at the end ("PSNR Y:... average:...\n"), one line per metric/model */
+    virtual std::string summary(long nframes) = 0;
 };
 
 /* each defined in its own file */
@@ -164,6 +166,20 @@ Metric *make_ssim();
 Metric *make_vmaf();                /* returns nullptr when built without libvmaf */
 
 /* ---- helpers --------------------------------------------------------------------- */
+
+static inline std::string strf(const char *fmt, ...)
+{
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    const int n = vsnprintf(nullptr, 0, fmt, ap);
+    va_end(ap);
+    std::string s((size_t)(n > 0 ? n : 0), '\0');
+    if (n > 0)
+        vsnprintf(&s[0], (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    return s;
+}
 
 static inline double psnr_from_mse(double mse, double peak)
 {

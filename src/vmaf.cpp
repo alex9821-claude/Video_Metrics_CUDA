@@ -197,23 +197,25 @@ public:
         return true;
     }
 
-    void summary(FILE *o, long n) override
+    std::string summary(long n) override
     {
+        std::string out;
         static const struct { VmafPoolingMethod m; const char *name; } pools[] = {
             { VMAF_POOL_METHOD_MEAN, "mean" }, { VMAF_POOL_METHOD_MIN, "min" },
             { VMAF_POOL_METHOD_MAX, "max" },   { VMAF_POOL_METHOD_HARMONIC_MEAN, "harmonic_mean" },
         };
         if (n < 1 || last < 1)
-            return;
+            return out;
         for (size_t m = 0; m < models.size(); m++) {
-            fprintf(o, "VMAF %s:", model_names[m].c_str());
+            out += "VMAF " + model_names[m] + ":";
             for (const auto &p : pools) {
                 double s;
                 if (vmaf_score_pooled(vmaf, models[m], p.m, &s, 0, (unsigned)(n - 1)) == 0)
-                    fprintf(o, " %s=%.6f", p.name, s);
+                    out += strf(" %s=%.6f", p.name, s);
             }
-            fprintf(o, "\n");
+            out += "\n";
         }
+        return out;
     }
 
 private:
